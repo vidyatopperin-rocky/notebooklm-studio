@@ -375,6 +375,15 @@ async function handleStateAction(message) {
       pendingDownload = { folder, filename, fullPath: isFullWinPath ? rawFolder : "", setAt: Date.now() };
       return { success: true, folder, filename, fullPath: pendingDownload.fullPath };
     }
+    if (message.action === "nlmDownload.pickFolder") {
+      try {
+        const resp = await fetch("http://127.0.0.1:8000/api/pick-folder");
+        const data = await resp.json();
+        return { success: !!data.ok, path: data.path || "", error: data.error || "" };
+      } catch (e) {
+        return { success: false, error: "Folder picker kholne ke liye PC par launch_dashboard.bat (server.py) chalayein." };
+      }
+    }
   } catch (e) {
     return { success: false, error: (e && e.message) || String(e) };
   }

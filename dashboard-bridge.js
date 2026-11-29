@@ -48,7 +48,8 @@ const STATE_TYPES = {
   NLM_STATE_PATCH: "nlmState.patch",
   NLM_ALARM_SET: "nlmAlarm.set",
   NLM_ALARM_CLEAR: "nlmAlarm.clear",
-  NLM_DOWNLOAD_PREPARE: "nlmDownload.prepare"
+  NLM_DOWNLOAD_PREPARE: "nlmDownload.prepare",
+  NLM_DOWNLOAD_PICK_FOLDER: "nlmDownload.pickFolder"
 };
 
 function friendlyRuntimeError(res) {

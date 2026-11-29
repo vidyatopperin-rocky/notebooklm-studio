@@ -1626,6 +1626,25 @@ function setupAiAutoControls() {
       updateDownloadFolderPreview();
     });
   }
+  document.getElementById("btn-pick-dl-folder")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-pick-dl-folder");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await sendToBridge({ type: "NLM_DOWNLOAD_PICK_FOLDER" }, 60000);
+      if (res && res.success) {
+        if (res.path && dlInp) {
+          dlInp.value = res.path;
+          try { localStorage.setItem("nlm_download_folder", res.path); } catch (e) {}
+          updateDownloadFolderPreview();
+          updateGlobalStatus(`📁 Download Folder chuna gaya: ${res.path}`, "success");
+        }
+      } else {
+        alert(`⚠️ ${res?.error || "Folder picker nahi khul saka. launch_dashboard.bat (server.py) on karein ya folder path seedha likhein."}`);
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 function renderAiAutoPanel() {
