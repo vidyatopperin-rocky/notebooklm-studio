@@ -1651,10 +1651,12 @@ function renderAiAutoPanel() {
   const box = document.getElementById("ai-auto-status");
   const startBtn = document.getElementById("btn-ai-auto-start");
   const stopBtn = document.getElementById("btn-ai-auto-stop");
-  if (startBtn) startBtn.disabled = !!(aiAutoRunning || aiExistingRunning);
-  if (stopBtn) stopBtn.disabled = !(aiAutoRunning || aiExistingRunning);
-  if (!box) return;
   const a = nlmState.aiAuto;
+  const ex = nlmState.aiExisting;
+  const active = !!(aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
+  if (startBtn) startBtn.disabled = active;
+  if (stopBtn) stopBtn.disabled = !active;
+  if (!box) return;
   if (!a) { box.textContent = "Abhi koi AI Auto run nahi hua. Start dabao to pehle batch bhejega, phir ~30 min wait karke khud rename + download karega."; return; }
   const c = a.counts || {};
   const range = (a.batchStart !== null && a.batchStart !== undefined) ? ("Batch P" + a.batchStart + ((a.batchEnd !== null && a.batchEnd !== undefined) ? "–P" + a.batchEnd : "")) : "Batch —";
@@ -1762,14 +1764,17 @@ function renderAiExistingPanel() {
   const box = document.getElementById("ai-existing-status");
   const startBtn = document.getElementById("btn-ai-existing-start");
   const stopBtn = document.getElementById("btn-ai-auto-stop");
-  if (startBtn) startBtn.disabled = !!(aiAutoRunning || aiExistingRunning);
-  if (stopBtn) stopBtn.disabled = !(aiAutoRunning || aiExistingRunning);
+  const a = nlmState.aiAuto;
+  const ex = nlmState.aiExisting;
+  const active = !!(aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
+  if (startBtn) startBtn.disabled = active;
+  if (stopBtn) stopBtn.disabled = !active;
   if (!box) return;
-  const a = nlmState.aiExisting;
-  if (!a) { box.textContent = "Pehle se bane hue Video/Audio items (jaise Samvidhan notebook ke 80 Audio + 87 Shorts) — kuch bheje bina, seedha rename + download. Har item ka prompt dashboard prompts se milega; ek hi prompt ke Audio aur Video ko wahi title milega, ye normal hai."; return; }
-  const c = a.counts || {};
+  const cur = nlmState.aiExisting;
+  if (!cur) { box.textContent = "Pehle se bane hue Video/Audio items (jaise Samvidhan notebook ke 80 Audio + 87 Shorts) — kuch bheje bina, seedha rename + download. Har item ka prompt dashboard prompts se milega; ek hi prompt ke Audio aur Video ko wahi title milega, ye normal hai."; return; }
+  const c = cur.counts || {};
   const labels = { renaming: "🏷️ Bane hue items check kar raha hai…", done: "✅ Poora ho gaya", stopped: "⏹ Roka gaya", quota: "🛑 Limit khatam — pass ruka", "no-prompts": "⚠️ Dashboard mein koi prompt nahi", unknown: "❓ Status nahi mila" };
-  box.textContent = (labels[a.status] || a.status || "") + " · prompts: " + (c.sent || 0) + " · check: " + (c.checked || 0) + " · rename: " + (c.renamed || 0) + " · download: " + (c.downloaded || 0) + " · pehle se done: " + (c.done || 0) + " · skip: " + (c.skipped || 0) + " · fail: " + (c.failed || 0);
+  box.textContent = (labels[cur.status] || cur.status || "") + " · prompts: " + (c.sent || 0) + " · check: " + (c.checked || 0) + " · rename: " + (c.renamed || 0) + " · download: " + (c.downloaded || 0) + " · pehle se done: " + (c.done || 0) + " · skip: " + (c.skipped || 0) + " · fail: " + (c.failed || 0);
 }
 
 function stopAiExistingPolling() {
@@ -1859,10 +1864,10 @@ window.startAiExistingFlow = async function () {
     counts: { sent: items.length, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
     items: [], startedAt: Date.now()
   };
+  aiExistingRunning = true; aiExistingSettled = false;
   persistState({ aiExisting: nlmState.aiExisting });
   renderAiExistingPanel();
   renderAiAutoPanel();
-  aiExistingRunning = true; aiExistingSettled = false;
   updateGlobalStatus("🤖 Bane hue items ka rename + download chal raha hai...", "ready");
   addLog("🤖 Bane hue items: " + items.length + " prompts se match kar rahe hain — kuch bheja nahi jayega.", "ready");
   startAiExistingPolling();
@@ -1945,9 +1950,10 @@ window.startAiAutoFlow = async function (opts) {
     counts: { sent: 0, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
     items: [], nextResumeAt: null, quotaError: ""
   };
+  aiAutoRunning = true; aiAutoSettled = false; aiAutoRunAuto = auto;
   persistState({ aiAuto: nlmState.aiAuto, settings: nlmState.settings });
   renderAiAutoPanel();
-  aiAutoRunning = true; aiAutoSettled = false; aiAutoRunAuto = auto;
+  renderAiExistingPanel();
   updateGlobalStatus("🤖 AI Auto: batch bhej rahe hain...", "ready");
   await startAutoBatch({ auto: auto, onOutputSent: (num) => { if (sentNumbers.indexOf(num) < 0) sentNumbers.push(num); } });
   if (aiAutoStopPending) {

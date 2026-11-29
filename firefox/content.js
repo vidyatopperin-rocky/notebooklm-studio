@@ -2157,6 +2157,10 @@ const NLM_LANG_PACKS = {
           else skipTitleKeys.add(key);
           continue;
         }
+        if (autoAiStopRequested) {
+          await save({ status: "stopped" });
+          return { outcome: "stopped" };
+        }
         if (cls.matchedNumber !== undefined && cls.matchedNumber !== null) doneNumbers.add(cls.matchedNumber);
         const core = await renameDownloadCore(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", itemType: item.type, preReadPrompt: pr.prompt, moreBtn: item.moreBtn || null });
         if (core.success) {
