@@ -1612,13 +1612,22 @@ const NLM_LANG_PACKS = {
         const setter = Object.getOwnPropertyDescriptor(proto, "value");
         try { f.setSelectionRange(0, (f.value || "").length); } catch (e) {}
         if (setter && setter.set) setter.set.call(f, newTitle); else f.value = newTitle;
-        f.dispatchEvent(new Event("input", { bubbles: true }));
+        try { f.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: newTitle })); } catch (e) { f.dispatchEvent(new Event("input", { bubbles: true })); }
         f.dispatchEvent(new Event("change", { bubbles: true }));
-        f.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
-        f.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
+        f.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        f.dispatchEvent(new KeyboardEvent("keypress", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        f.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+        const frm = f.closest("form");
+        if (frm) {
+          try { frm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); } catch (e) {}
+        }
       }
     } catch (e) { return { ok: false, error: "Title likhte waqt error: " + (e.message || e) }; }
-    try { f.blur(); } catch (e) {}
+    try {
+      f.blur();
+      f.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+      f.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    } catch (e) {}
     return { ok: true };
   }
   // v7.10.0: dialog button se prompt padhna — readPromptFromDetail aur audio menu fallback dono use karte hain.
@@ -1730,7 +1739,7 @@ const NLM_LANG_PACKS = {
       if (!renamed) {
         const set = setArtifactTitle(newTitle);
         if (set.ok) {
-          await pause(900);
+          await pause(1500);
           renamed = readArtifactTitle() === newTitle;
         }
         if (!renamed && opts.moreBtn) {
