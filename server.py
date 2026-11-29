@@ -2,8 +2,10 @@ import http.server
 import socketserver
 import webbrowser
 import os
+import sys
 import json
 import shutil
+import subprocess
 
 PORT = 8000
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
@@ -26,19 +28,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] == "/api/pick-folder":
             try:
-                import tkinter as tk
-                from tkinter import filedialog
-                root = tk.Tk()
-                root.withdraw()
-                try:
-                    root.attributes("-topmost", True)
-                except Exception:
-                    pass
-                folder = filedialog.askdirectory(title="NotebookLM Download Folder Chuno")
-                try:
-                    root.destroy()
-                except Exception:
-                    pass
+                tk_code = (
+                    "import tkinter as tk; from tkinter import filedialog; "
+                    "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); r.update(); "
+                    "p = filedialog.askdirectory(title='NotebookLM Download Folder Chuno', parent=r); "
+                    "r.destroy(); print(p or '')"
+                )
+                proc = subprocess.run([sys.executable, "-c", tk_code], capture_output=True, text=True, timeout=120)
+                folder = (proc.stdout or "").strip()
                 body = json.dumps({"ok": True, "path": os.path.normpath(folder) if folder else ""}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
