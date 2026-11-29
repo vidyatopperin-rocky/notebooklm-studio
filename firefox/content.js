@@ -2783,16 +2783,40 @@ const NLM_LANG_PACKS = {
                   : "Bane hue items wala pass shuru ho gaya — progress auto_ai_status se track ho raha hai."
               };
             } else if (msg.mode === "auto_ai_status") {
-              const st = await loadAutoAiState();
+              let st = await loadAutoAiState();
+              if (!autoAiRunning && st && (st.running || st.status === "waiting" || st.status === "renaming")) {
+                st = Object.assign({}, st, {
+                  running: false,
+                  status: "interrupted",
+                  error: st.error || "Browser/tab band hone se pichla pass ruk gaya tha.",
+                  updatedAt: Date.now()
+                });
+                await saveAutoAiState(st);
+              }
               res = {
                 success: true,
                 action: "auto_ai_status",
                 confirmed: true,
-                data: Object.assign({}, st || {}, { running: autoAiRunning, isGenerating: isGeneratingActive(), isBusy: isBusy, autoAiRunning: autoAiRunning })
+                running: !!autoAiRunning,
+                data: Object.assign({}, st || {}, { running: !!autoAiRunning, isGenerating: isGeneratingActive(), isBusy: isBusy, autoAiRunning: !!autoAiRunning })
               };
             } else if (msg.mode === "auto_ai_stop") {
               autoAiStopRequested = true;
-              res = { success: true, action: "auto_ai_stop", confirmed: true, message: "AI Auto rokne ka signal bhej diya — chal raha pass agle checkpoint par ruk jayega." };
+              if (!autoAiRunning) {
+                try {
+                  const st = await loadAutoAiState();
+                  if (st && (st.running || st.status === "waiting" || st.status === "renaming")) {
+                    await saveAutoAiState(Object.assign({}, st, {
+                      running: false,
+                      status: "stopped",
+                      error: st.error || "User ne roka.",
+                      updatedAt: Date.now()
+                    }));
+                  }
+                } catch (e) {}
+                return { ok: true, success: true, stopped: true, running: false, action: "auto_ai_stop", confirmed: true, message: "Koi active pass nahi chal raha — stale state clear kar di." };
+              }
+              res = { success: true, action: "auto_ai_stop", confirmed: true, running: true, message: "AI Auto rokne ka signal bhej diya — chal raha pass agle checkpoint par ruk jayega." };
             } else if (msg.mode === "audio") {
               res = await generateAudioFlow(msg.topic || "", flowOpts);
             } else if (!msg.mode || msg.mode === "video") {

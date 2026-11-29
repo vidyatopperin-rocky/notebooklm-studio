@@ -1638,6 +1638,7 @@ let aiExistingRunning = false;   // v7.10.1: bane hue items wala pass chal raha 
 let aiExistingSettled = false;
 let aiExistingPollTimer = null;
 let aiExistingRunId = 0;
+let aiExistingStopPending = false;
 
 function setupAiAutoControls() {
   document.getElementById("btn-ai-auto-start")?.addEventListener("click", () => window.startAiAutoFlow());
@@ -1738,6 +1739,7 @@ function finalizeAiAuto(res, source) {
   }
   aiAutoSettled = true;
   aiAutoRunning = false;
+  aiAutoStopPending = false;
   stopAiAutoPolling();
   const d = (res && res.data) || {};
   const a = nlmState.aiAuto || {};
@@ -1749,6 +1751,7 @@ function finalizeAiAuto(res, source) {
   nlmState.aiAuto = a;
   persistState({ aiAuto: a });
   renderAiAutoPanel();
+  renderAiExistingPanel();
   const c = a.counts || {};
   if (res && res.success) {
     const msg = "🤖 AI Auto poora: " + (c.checked || 0) + " check, " + (c.renamed || 0) + " rename + " + (c.downloaded || 0) + " download, " + (c.done || 0) + " pehle se done, " + (c.skipped || 0) + " skip, " + (c.failed || 0) + " fail.";
@@ -1856,6 +1859,7 @@ function finalizeAiExisting(res, source) {
   }
   aiExistingSettled = true;
   aiExistingRunning = false;
+  aiExistingStopPending = false;
   stopAiExistingPolling();
   const d = (res && res.data) || {};
   const a = nlmState.aiExisting || {};
@@ -1866,6 +1870,7 @@ function finalizeAiExisting(res, source) {
   nlmState.aiExisting = a;
   persistState({ aiExisting: a });
   renderAiExistingPanel();
+  renderAiAutoPanel();
   const c = a.counts || {};
   if (res && res.success) {
     const msg = "🤖 Bane hue items poora: " + (c.checked || 0) + " check, " + (c.renamed || 0) + " rename + " + (c.downloaded || 0) + " download, " + (c.done || 0) + " pehle se done, " + (c.skipped || 0) + " skip, " + (c.failed || 0) + " fail.";
@@ -1908,7 +1913,7 @@ window.startAiExistingFlow = async function () {
     counts: { sent: items.length, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
     items: [], startedAt: Date.now()
   };
-  aiExistingRunning = true; aiExistingSettled = false;
+  aiExistingRunning = true; aiExistingSettled = false; aiExistingStopPending = false;
   persistState({ aiExisting: nlmState.aiExisting });
   renderAiExistingPanel();
   renderAiAutoPanel();
@@ -1928,28 +1933,40 @@ window.startAiExistingFlow = async function () {
 // dobara lo, chal raha ho to polling wapas shuru karo (dobara shuru mat karo).
 async function resumeAiExistingAfterReload() {
   const a = nlmState.aiExisting;
-  if (!a || !a.enabled) return;
-  if (a.status !== "renaming") return;
+  if (!a || a.status !== "renaming") return;
   addLog("♻️ Dashboard reload hua — bane hue items wale pass ka status dobara check kar rahe hain...", "ready");
   const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
   const d = res && res.data;
-  if (d && d.status && d.mode === "existing") {
+  if (d && d.status && (!d.mode || d.mode === "existing")) {
     if (d.counts) a.counts = d.counts;
     if (Array.isArray(d.items)) { a.items = d.items; syncDownloadedFromAiItems(d.items); }
-    a.status = d.status;
-    persistState({ aiExisting: a });
-    renderAiExistingPanel();
-    if (d.status === "renaming" || d.autoAiRunning) {
-      aiExistingRunning = true; aiExistingSettled = false;
+    const stillRunning = !!(d.running !== false && d.autoAiRunning !== false && (d.status === "renaming" || d.autoAiRunning === true));
+    if (stillRunning) {
+      a.status = d.status;
+      persistState({ aiExisting: a });
+      renderAiExistingPanel();
+      renderAiAutoPanel();
+      aiExistingRunning = true; aiExistingSettled = false; aiExistingStopPending = false;
       startAiExistingPolling();
     } else {
-      addLog("🤖 Bane hue items ka aakhri status: " + d.status + ".", "ready");
+      a.enabled = false;
+      a.status = (d.status === "renaming") ? "stopped" : d.status;
+      aiExistingRunning = false; aiExistingSettled = true; aiExistingStopPending = false;
+      stopAiExistingPolling();
+      persistState({ aiExisting: a });
+      renderAiExistingPanel();
+      renderAiAutoPanel();
+      addLog("🤖 Bane hue items ka aakhri status: " + a.status + ".", "ready");
     }
   } else {
+    a.enabled = false;
     a.status = "unknown";
+    aiExistingRunning = false; aiExistingSettled = true; aiExistingStopPending = false;
+    stopAiExistingPolling();
     persistState({ aiExisting: a });
     renderAiExistingPanel();
-    addLog("⚠️ Bane hue items ka status NotebookLM se nahi mila (extension reload hua hoga) — Studio mein check karo.", "error");
+    renderAiAutoPanel();
+    addLog("⚠️ Bane hue items ka status NotebookLM se nahi mila (browser/extension band hua hoga) — dubara chala sakte hain.", "error");
   }
 }
 
@@ -2048,15 +2065,28 @@ window.startAiAutoFlow = async function (opts) {
   }
 };
 
-window.stopAiAutoFlow = function () {
+window.stopAiAutoFlow = async function () {
   // v7.10.1: bane hue items wala pass chal raha ho to usi ko roko (shared auto_ai_stop signal).
   const ex = nlmState.aiExisting;
   if (aiExistingRunning || (ex && ex.status === "renaming")) {
+    if (aiExistingStopPending || !aiExistingRunning) {
+      aiExistingStopPending = false;
+      aiExistingSettled = false;
+      finalizeAiExisting({ success: false, data: { status: "stopped", counts: ex?.counts } }, "force-stop");
+      return;
+    }
+    aiExistingStopPending = true;
     if (ex) { ex.enabled = false; persistState({ aiExisting: ex }); }
-    sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch(() => {});
     addLog("⏹ Bane hue items wala pass rokne ka signal bheja — chal raha item khatam hote hi ruk jayega.", "ready");
     updateGlobalStatus("⏹ Bane hue items wala pass rok rahe hain...", "ready");
     renderAiExistingPanel();
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch((e) => ({ success: false, error: e?.message || "stop failed" }));
+    const d = (res && res.data) || res || {};
+    const notRunning = !res || !(res.success || res.ok) || (d.running === false && d.autoAiRunning !== true);
+    if (notRunning && !aiExistingSettled) {
+      aiExistingStopPending = false;
+      finalizeAiExisting({ success: false, data: { status: "stopped", counts: d.counts || ex?.counts } }, "stop");
+    }
     return;
   }
   const a = nlmState.aiAuto;
@@ -2064,41 +2094,65 @@ window.stopAiAutoFlow = function () {
     updateGlobalStatus("AI Auto abhi chal nahi raha.", "ready");
     return;
   }
+  if ((aiAutoStopPending && !batchRunning) || (!aiAutoRunning && a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0)) {
+    aiAutoStopPending = false;
+    aiAutoSettled = false;
+    finalizeAiAuto({ success: false, data: { status: "stopped", counts: a?.counts } }, "force-stop");
+    return;
+  }
   aiAutoStopPending = true;   // bhejte waqt Stop: pass shuru hi mat karo
   if (batchRunning) stopAutoBatch();
   if (a) { a.enabled = false; persistState({ aiAuto: a }); }
-  sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch(() => {});
   addLog("⏹ AI Auto rokne ka signal bheja — chal raha pass agle checkpoint par ruk jayega.", "ready");
   updateGlobalStatus("⏹ AI Auto rok rahe hain...", "ready");
   renderAiAutoPanel();
+  const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch((e) => ({ success: false, error: e?.message || "stop failed" }));
+  const d = (res && res.data) || res || {};
+  const notRunning = !res || !(res.success || res.ok) || (d.running === false && d.autoAiRunning !== true);
+  if (!batchRunning && notRunning && !aiAutoSettled) {
+    aiAutoStopPending = false;
+    finalizeAiAuto({ success: false, data: { status: "stopped", counts: d.counts || a?.counts } }, "stop");
+  }
 };
 
 // Dashboard reload hua jab AI Auto chal raha tha: content script se status dobara lo,
 // chal raha ho to polling wapas shuru karo (dobara bhejo mat).
 async function resumeAiAutoAfterReload() {
   const a = nlmState.aiAuto;
-  if (!a || !a.enabled) return;
-  if (a.status !== "waiting" && a.status !== "renaming" && a.status !== "sending") return;
+  if (!a || (a.status !== "waiting" && a.status !== "renaming" && a.status !== "sending")) return;
   addLog("♻️ Dashboard reload hua — AI Auto ka status dobara check kar rahe hain...", "ready");
   const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
   const d = res && res.data;
   if (d && d.status) {
     if (d.counts) a.counts = d.counts;
     if (Array.isArray(d.items)) { a.items = d.items; syncDownloadedFromAiItems(d.items); }
-    a.status = d.status;
-    persistState({ aiAuto: a });
-    renderAiAutoPanel();
-    if (d.status === "waiting" || d.status === "renaming" || d.autoAiRunning) {
-      aiAutoRunning = true; aiAutoSettled = false; aiAutoRunAuto = false;
+    const stillRunning = !!(d.running !== false && d.autoAiRunning !== false && (d.status === "waiting" || d.status === "renaming" || d.autoAiRunning === true));
+    if (stillRunning) {
+      a.status = d.status;
+      persistState({ aiAuto: a });
+      renderAiAutoPanel();
+      renderAiExistingPanel();
+      aiAutoRunning = true; aiAutoSettled = false; aiAutoRunAuto = false; aiAutoStopPending = false;
       startAiAutoPolling();
     } else {
-      addLog("🤖 AI Auto ka aakhri status: " + d.status + ".", "ready");
+      a.enabled = false;
+      a.status = (d.status === "waiting" || d.status === "renaming" || d.status === "sending") ? "stopped" : d.status;
+      aiAutoRunning = false; aiAutoSettled = true; aiAutoStopPending = false;
+      stopAiAutoPolling();
+      persistState({ aiAuto: a });
+      renderAiAutoPanel();
+      renderAiExistingPanel();
+      addLog("🤖 AI Auto ka aakhri status: " + a.status + ".", "ready");
     }
   } else {
+    a.enabled = false;
     a.status = "unknown";
+    aiAutoRunning = false; aiAutoSettled = true; aiAutoStopPending = false;
+    stopAiAutoPolling();
     persistState({ aiAuto: a });
     renderAiAutoPanel();
-    addLog("⚠️ AI Auto ka status NotebookLM se nahi mila (extension reload hua hoga) — Studio mein check karo.", "error");
+    renderAiExistingPanel();
+    addLog("⚠️ AI Auto ka status NotebookLM se nahi mila (browser/extension band hua hoga) — dubara chala sakte hain.", "error");
   }
 }
 function setupAutoBatchControls() {
