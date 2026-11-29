@@ -4,10 +4,13 @@
 // v4.6.0: persistent resume state (chrome.storage.local), alarms for auto-resume,
 //         NotebookLM tab is focused while a command runs, service worker keep-alive.
 
+const isFirefoxBrowser = typeof browser !== "undefined" && !!browser.runtime;
+const extApi = isFirefoxBrowser ? browser : chrome;
+
 async function queryTabs(queryInfo) {
-  if (typeof browser !== "undefined" && browser.tabs && browser.tabs.query) {
+  if (isFirefoxBrowser && browser.tabs && browser.tabs.query) {
     try {
-      return await browser.tabs.query(queryInfo);
+      return (await browser.tabs.query(queryInfo)) || [];
     } catch (e) {
       return [];
     }
@@ -30,14 +33,56 @@ async function queryTabs(queryInfo) {
   return [];
 }
 
-function pickBestTab(tabs) {
+async function getFocusedWindowId() {
+  try {
+    if (isFirefoxBrowser && browser.windows && browser.windows.getLastFocused) {
+      const w = await browser.windows.getLastFocused();
+      return (w && w.id != null) ? w.id : null;
+    }
+    if (typeof chrome !== "undefined" && chrome.windows && chrome.windows.getLastFocused) {
+      return await new Promise((resolve) => {
+        try {
+          chrome.windows.getLastFocused((w) => {
+            resolve(chrome.runtime.lastError || !w ? null : w.id);
+          });
+        } catch (e) {
+          resolve(null);
+        }
+      });
+    }
+  } catch (e) {}
+  return null;
+}
+
+function pickBestTab(tabs, focusedWindowId) {
   if (!tabs || tabs.length === 0) return null;
-  // Priority 1: Active tab in current/focused window
-  const activeTab = tabs.find((t) => t.active);
-  if (activeTab) return activeTab;
-  // Priority 2: Most recently accessed tab
-  const sorted = [...tabs].sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
-  return sorted[0];
+  const byRecency = (a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0);
+  if (focusedWindowId != null) {
+    const focusedActive = tabs.find((t) => t.active && t.windowId === focusedWindowId);
+    if (focusedActive) return focusedActive;
+    const inFocused = tabs.filter((t) => t.windowId === focusedWindowId).sort(byRecency);
+    if (inFocused.length > 0) return inFocused[0];
+  }
+  const activeTabs = tabs.filter((t) => t.active).sort(byRecency);
+  if (activeTabs.length > 0) return activeTabs[0];
+  return [...tabs].sort(byRecency)[0];
+}
+
+function isNotebookLMUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if (host === "notebooklm.google.com" || host === "notebook.google.com" || host === "notebooklm.google") {
+      return true;
+    }
+    if ((host.endsWith(".google.com") || host.endsWith(".google")) && /^\/([^/]+\/)?notebook(\/|$)/.test(path)) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
 }
 
 async function findNotebookLMTab() {
@@ -49,29 +94,19 @@ async function findNotebookLMTab() {
     "*://*.google.com/*/notebook/*",
     "*://*.google/notebook/*"
   ];
+  const focusedWindowId = await getFocusedWindowId();
 
   // Strategy 1: Query by specific URL match pattern
   const matchedTabs = await queryTabs({ url: patterns });
   if (matchedTabs.length > 0) {
-    return pickBestTab(matchedTabs);
+    return pickBestTab(matchedTabs, focusedWindowId);
   }
 
-  // Strategy 2: Query all tabs across all windows
+  // Strategy 2: Query all tabs across all windows with strict host check
   const allTabs = await queryTabs({});
-  const filtered = allTabs.filter((t) => {
-    const u = (t.url || "").toLowerCase();
-    const title = (t.title || "").toLowerCase();
-    // never treat dashboard tabs (local or github.io) as a NotebookLM tab
-    if (u.startsWith("http://localhost") || u.startsWith("http://127.0.0.1") || u.includes(".github.io") || u.startsWith("chrome-extension://") || u.startsWith("moz-extension://")) return false;
-    return (
-      u.includes("notebooklm.google") ||
-      u.includes("notebook.google") ||
-      (u.includes("google.") && u.includes("/notebook")) ||
-      (title.includes("notebooklm") && u.includes("google."))
-    );
-  });
+  const filtered = allTabs.filter((t) => isNotebookLMUrl(t.url));
 
-  return pickBestTab(filtered);
+  return pickBestTab(filtered, focusedWindowId);
 }
 
 // Auto-reinject content script if receiving end does not exist
@@ -105,14 +140,17 @@ async function ensureContentScriptInjected(tabId) {
 
 async function sendTabMessage(tabId, payload) {
   for (let attempt = 1; attempt <= 2; attempt++) {
-    if (typeof browser !== "undefined" && browser.tabs && browser.tabs.sendMessage) {
+    if (isFirefoxBrowser && browser.tabs && browser.tabs.sendMessage) {
       try {
         const res = await browser.tabs.sendMessage(tabId, payload);
         return res || { success: true };
       } catch (e) {
         const msg = (e && e.message) ? e.message : String(e);
         if (msg.includes("Receiving end does not exist") && attempt === 1) {
-          await ensureContentScriptInjected(tabId);
+          const injected = await ensureContentScriptInjected(tabId);
+          if (!injected) {
+            return { success: false, error: "Could not inject content script into NotebookLM tab." };
+          }
           continue;
         }
         return { success: false, error: msg };
@@ -135,7 +173,10 @@ async function sendTabMessage(tabId, payload) {
       });
 
       if (res && res.error && res.error.includes("Receiving end does not exist") && attempt === 1) {
-        await ensureContentScriptInjected(tabId);
+        const injected = await ensureContentScriptInjected(tabId);
+        if (!injected) {
+          return { success: false, error: "Could not inject content script into NotebookLM tab." };
+        }
         continue;
       }
       return res;
@@ -146,7 +187,6 @@ async function sendTabMessage(tabId, payload) {
 }
 
 // ---------- v4.5.0: helpers (focus tab, keep service worker alive, persistent state) ----------
-const extApi = (typeof browser !== "undefined" && browser.runtime) ? browser : chrome;
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function activateTab(tab) {
@@ -185,9 +225,12 @@ function startKeepAlive() {
 
 const STATE_KEY = "nlm_state";
 const BACKUP_KEY = "nlm_backup";
+const MOVE_QUEUE_KEY = "nlm_pending_moves";
 const ALARM_NAME = "nlm-resume";
+const PENDING_DOWNLOAD_TTL_MS = 60000;
 let stateQueue = Promise.resolve();
-let pendingDownload = null;
+let moveQueue = Promise.resolve();
+const pendingDownloads = [];
 const requeuedDownloadUrls = new Set();
 const pendingFullMoveIds = new Map();
 
@@ -225,39 +268,131 @@ function inferExtension(item) {
   return "";
 }
 
+function pruneExpiredDownloads() {
+  const now = Date.now();
+  while (pendingDownloads.length > 0 && (now - pendingDownloads[0].setAt >= PENDING_DOWNLOAD_TTL_MS)) {
+    pendingDownloads.shift();
+  }
+}
+
+function isNotebookLMDownload(item) {
+  if (!item) return false;
+  const url = (item.url ? String(item.url) : "").toLowerCase();
+  const ref = (item.referrer ? String(item.referrer) : "").toLowerCase();
+  if (url.startsWith("blob:https://notebooklm.google") || url.startsWith("blob:https://notebook.google")) return true;
+  if (ref.includes("notebooklm.google") || ref.includes("notebook.google")) return true;
+  if (url.includes("notebooklm.google") || url.includes("notebook.google") || url.includes("googleusercontent.com")) return true;
+  return false;
+}
+
+async function downloadsSearch(query) {
+  const dl = extApi && extApi.downloads;
+  if (!dl || !dl.search) return [];
+  if (isFirefoxBrowser) {
+    try {
+      return (await browser.downloads.search(query)) || [];
+    } catch (e) {
+      return [];
+    }
+  }
+  return new Promise((resolve) => {
+    try {
+      dl.search(query, (res) => {
+        resolve(chrome.runtime.lastError ? [] : (res || []));
+      });
+    } catch (e) {
+      resolve([]);
+    }
+  });
+}
+
+async function fetchLocalServer(path, options, timeoutMs) {
+  for (let p = 8000; p <= 8009; p++) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const fetchOpts = Object.assign({}, options || {}, controller ? { signal: controller.signal } : {});
+      const resp = await fetch(`http://127.0.0.1:${p}${path}`, fetchOpts);
+      const data = await resp.json().catch(() => null);
+      if (data && typeof data === "object" && "ok" in data) {
+        return { reached: true, ok: resp.ok && !!data.ok, status: resp.status, data };
+      }
+    } catch (e) {
+      // Port not listening, timed out, or non-server.py response; try next port
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return { reached: false, ok: false, error: "Local server (server.py) not reachable on ports 8000-8009" };
+}
+
+function savePendingMove(downloadId, destDir) {
+  if (downloadId == null || !destDir) return Promise.resolve();
+  const key = String(downloadId);
+  pendingFullMoveIds.set(downloadId, destDir);
+  moveQueue = moveQueue.then(async () => {
+    const stored = await storageGetRaw([MOVE_QUEUE_KEY]);
+    const map = (stored.data && stored.data[MOVE_QUEUE_KEY] && typeof stored.data[MOVE_QUEUE_KEY] === "object")
+      ? Object.assign({}, stored.data[MOVE_QUEUE_KEY])
+      : {};
+    map[key] = { destDir, setAt: Date.now() };
+    // Prune stale entries older than 24h
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const k of Object.keys(map)) {
+      if (!map[k] || (map[k].setAt && map[k].setAt < cutoff)) delete map[k];
+    }
+    await storageSetRaw({ [MOVE_QUEUE_KEY]: map });
+  }).catch(() => {});
+  return moveQueue;
+}
+
+function popPendingMove(downloadId) {
+  const memDest = pendingFullMoveIds.get(downloadId);
+  pendingFullMoveIds.delete(downloadId);
+  const key = String(downloadId);
+  let resolvedDest = memDest || null;
+  moveQueue = moveQueue.then(async () => {
+    const stored = await storageGetRaw([MOVE_QUEUE_KEY]);
+    const map = (stored.data && stored.data[MOVE_QUEUE_KEY] && typeof stored.data[MOVE_QUEUE_KEY] === "object")
+      ? Object.assign({}, stored.data[MOVE_QUEUE_KEY])
+      : {};
+    if (map[key]) {
+      if (!resolvedDest && map[key].destDir) resolvedDest = map[key].destDir;
+      delete map[key];
+      await storageSetRaw({ [MOVE_QUEUE_KEY]: map });
+    }
+  }).catch(() => {});
+  return moveQueue.then(() => resolvedDest);
+}
+
 try {
   const dl = extApi && extApi.downloads;
   if (dl && dl.onDeterminingFilename) {
     dl.onDeterminingFilename.addListener((item, suggest) => {
-      if (pendingDownload && (Date.now() - pendingDownload.setAt < 60000)) {
-        const ref = ((item.referrer || "") + " " + (item.url || "")).toLowerCase();
-        const isNlm = ref.includes("notebook") || ref.includes("googleusercontent") || ref.includes("blob:") || ref.includes("google.com");
-        if (isNlm) {
-          const pd = pendingDownload;
-          pendingDownload = null;
-          if (pd.fullPath) pendingFullMoveIds.set(item.id, pd.fullPath);
-          const ext = inferExtension(item);
-          const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
-          try {
-            suggest({ filename: target, conflictAction: "uniquify" });
-            return;
-          } catch (e) {}
-        }
+      pruneExpiredDownloads();
+      if (pendingDownloads.length > 0 && isNotebookLMDownload(item)) {
+        const pd = pendingDownloads.shift();
+        if (pd.fullPath && item.id != null) savePendingMove(item.id, pd.fullPath);
+        const ext = inferExtension(item);
+        const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
+        try {
+          suggest({ filename: target, conflictAction: "uniquify" });
+          return;
+        } catch (e) {}
       }
       try { suggest(); } catch (e) {}
     });
   } else if (dl && dl.onCreated) {
     dl.onCreated.addListener(async (item) => {
-      if (!pendingDownload || (Date.now() - pendingDownload.setAt >= 60000)) return;
+      pruneExpiredDownloads();
+      if (pendingDownloads.length === 0) return;
       if (!item || !item.url || item.url.startsWith("blob:")) return;
       if (requeuedDownloadUrls.has(item.url)) {
         requeuedDownloadUrls.delete(item.url);
         return;
       }
-      const ref = ((item.referrer || "") + " " + (item.url || "")).toLowerCase();
-      if (!(ref.includes("notebook") || ref.includes("googleusercontent") || ref.includes("google.com"))) return;
-      const pd = pendingDownload;
-      pendingDownload = null;
+      if (!isNotebookLMDownload(item)) return;
+      const pd = pendingDownloads.shift();
       const ext = inferExtension(item);
       const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
       try {
@@ -266,7 +401,7 @@ try {
         await dl.cancel(item.id);
         try { await dl.erase({ id: item.id }); } catch (e) {}
         const newId = await dl.download({ url: item.url, filename: target, conflictAction: "uniquify" });
-        if (pd.fullPath && newId != null) pendingFullMoveIds.set(newId, pd.fullPath);
+        if (pd.fullPath && newId != null) await savePendingMove(newId, pd.fullPath);
       } catch (e) {
         requeuedDownloadUrls.delete(item.url);
       }
@@ -275,56 +410,96 @@ try {
   if (dl && dl.onChanged) {
     dl.onChanged.addListener(async (delta) => {
       if (!delta || !delta.state || delta.state.current !== "complete") return;
-      const destDir = pendingFullMoveIds.get(delta.id);
+      const destDir = await popPendingMove(delta.id);
       if (!destDir) return;
-      pendingFullMoveIds.delete(delta.id);
       try {
-        const items = await new Promise((r) => {
-          const p = dl.search({ id: delta.id }, (res) => r(res || []));
-          if (p && p.then) p.then((res) => r(res || [])).catch(() => r([]));
-        });
+        const items = await downloadsSearch({ id: delta.id });
         const src = items && items[0] && items[0].filename;
-        if (src) {
-          for (let p = 8000; p <= 8005; p++) {
-            try {
-              const r = await fetch(`http://127.0.0.1:${p}/api/move-download`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ src, destDir })
-              });
-              if (r.ok) break;
-            } catch (e) {}
-          }
+        if (!src) {
+          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed: could not resolve downloaded file path for id ${delta.id}` }]);
+          return;
         }
-      } catch (e) {}
+        const res = await fetchLocalServer("/api/move-download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ src, destDir })
+        }, 15000);
+        if (!res.ok) {
+          const errMsg = (res.data && res.data.error) || res.error || `HTTP ${res.status || "error"}`;
+          console.warn("Move download failed:", errMsg);
+          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed (${src} -> ${destDir}): ${errMsg}` }]);
+        }
+      } catch (e) {
+        const errMsg = (e && e.message) || String(e);
+        console.warn("Move download error:", errMsg);
+        await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download error: ${errMsg}` }]);
+      }
     });
   }
 } catch (e) {}
 
-function storageGet(keys) {
-  return new Promise((resolve) => {
+async function storageGetRaw(keys) {
+  if (isFirefoxBrowser && browser.storage && browser.storage.local) {
     try {
-      const area = extApi.storage.local;
-      const r = area.get(keys, (res) => resolve(res || {}));
-      if (r && r.then) r.then((res) => resolve(res || {})).catch(() => resolve({}));
-    } catch (e) { resolve({}); }
-  });
+      const res = await browser.storage.local.get(keys);
+      return { ok: true, data: res || {} };
+    } catch (e) {
+      return { ok: false, data: {}, error: (e && e.message) || String(e) };
+    }
+  }
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get(keys, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, data: {}, error: chrome.runtime.lastError.message });
+          } else {
+            resolve({ ok: true, data: res || {} });
+          }
+        });
+      } catch (e) {
+        resolve({ ok: false, data: {}, error: (e && e.message) || String(e) });
+      }
+    });
+  }
+  return { ok: false, data: {}, error: "Storage API unavailable" };
 }
-function storageSet(obj) {
-  return new Promise((resolve) => {
+
+async function storageSetRaw(obj) {
+  if (isFirefoxBrowser && browser.storage && browser.storage.local) {
     try {
-      const area = extApi.storage.local;
-      const r = area.set(obj, () => resolve(true));
-      if (r && r.then) r.then(() => resolve(true)).catch(() => resolve(false));
-    } catch (e) { resolve(false); }
-  });
+      await browser.storage.local.set(obj);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  }
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.set(obj, () => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve({ ok: true });
+          }
+        });
+      } catch (e) {
+        resolve({ ok: false, error: (e && e.message) || String(e) });
+      }
+    });
+  }
+  return { ok: false, error: "Storage API unavailable" };
 }
 
 function patchState(patch, logLines, backup) {
   // serialised so two quick patches never overwrite each other
   stateQueue = stateQueue.then(async () => {
-    const stored = await storageGet([STATE_KEY]);
-    const state = stored[STATE_KEY] || { status: "idle", log: [] };
+    const stored = await storageGetRaw([STATE_KEY]);
+    if (!stored.ok) {
+      throw new Error(stored.error || "Failed to read extension storage");
+    }
+    const state = stored.data[STATE_KEY] || { status: "idle", log: [] };
     if (patch && typeof patch === "object") {
       for (const k of Object.keys(patch)) {
         if (patch[k] === null) delete state[k];
@@ -337,15 +512,24 @@ function patchState(patch, logLines, backup) {
     state.updatedAt = Date.now();
     const out = { [STATE_KEY]: state };
     if (backup && typeof backup === "object") out[BACKUP_KEY] = backup;
-    await storageSet(out);
+    const saved = await storageSetRaw(out);
+    if (!saved.ok) {
+      throw new Error(saved.error || "Failed to write extension storage");
+    }
     return state;
-  }).catch(() => ({}));
-  return stateQueue;
+  });
+  // Keep stateQueue alive for subsequent callers while returning the rejection to the current caller
+  const current = stateQueue;
+  stateQueue = stateQueue.catch(() => {});
+  return current;
 }
 
 async function getStateAndBackup() {
-  const stored = await storageGet([STATE_KEY, BACKUP_KEY]);
-  return { state: stored[STATE_KEY] || null, backup: stored[BACKUP_KEY] || null };
+  const stored = await storageGetRaw([STATE_KEY, BACKUP_KEY]);
+  if (!stored.ok) {
+    throw new Error(stored.error || "Failed to read extension storage");
+  }
+  return { state: stored.data[STATE_KEY] || null, backup: stored.data[BACKUP_KEY] || null };
 }
 
 async function handleStateAction(message) {
@@ -377,18 +561,26 @@ async function handleStateAction(message) {
       const isFullWinPath = /^[a-zA-Z]:[\\/]/.test(rawFolder);
       const folder = isFullWinPath ? "NotebookLM_MoveQueue" : sanitizePathSegment(rawFolder);
       const filename = sanitizeFileName(message.filename || "NotebookLM_Output");
-      pendingDownload = { folder, filename, fullPath: isFullWinPath ? rawFolder : "", setAt: Date.now() };
-      return { success: true, folder, filename, fullPath: pendingDownload.fullPath };
+      pruneExpiredDownloads();
+      const entry = { folder, filename, fullPath: isFullWinPath ? rawFolder : "", setAt: Date.now() };
+      pendingDownloads.push(entry);
+      return { success: true, folder, filename, fullPath: entry.fullPath };
     }
     if (message.action === "nlmDownload.pickFolder") {
-      for (let p = 8000; p <= 8005; p++) {
-        try {
-          const resp = await fetch(`http://127.0.0.1:${p}/api/pick-folder`);
-          const data = await resp.json();
-          return { success: !!data.ok, path: data.path || "", error: data.error || "" };
-        } catch (e) {}
+      const keepAlive = startKeepAlive();
+      try {
+        const res = await fetchLocalServer("/api/pick-folder", { method: "GET" }, 125000);
+        if (!res.reached) {
+          return { success: false, error: "Folder picker kholne ke liye PC par launch_dashboard.bat (server.py) chalayein." };
+        }
+        return {
+          success: res.ok,
+          path: (res.data && res.data.path) || "",
+          error: (res.data && res.data.error) || ""
+        };
+      } finally {
+        clearInterval(keepAlive);
       }
-      return { success: false, error: "Folder picker kholne ke liye PC par launch_dashboard.bat (server.py) chalayein." };
     }
   } catch (e) {
     return { success: false, error: (e && e.message) || String(e) };
@@ -396,66 +588,92 @@ async function handleStateAction(message) {
   return { success: false, error: "Unknown state action" };
 }
 
+async function sendWakeMessageToTab(tabId, reason) {
+  if (isFirefoxBrowser && browser.tabs && browser.tabs.sendMessage) {
+    try {
+      await browser.tabs.sendMessage(tabId, { type: "NLM_WAKE", reason: reason });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  if (typeof chrome !== "undefined" && chrome.tabs && chrome.tabs.sendMessage) {
+    return new Promise((resolve) => {
+      try {
+        chrome.tabs.sendMessage(tabId, { type: "NLM_WAKE", reason: reason }, () => {
+          resolve(!(chrome.runtime && chrome.runtime.lastError));
+        });
+      } catch (e) {
+        resolve(false);
+      }
+    });
+  }
+  return false;
+}
+
 async function wakeDashboards(reason) {
   const tabs = await queryTabs({ url: ["http://localhost/*", "http://127.0.0.1/*", "https://*.github.io/*"] });
   let sent = 0;
   for (const t of tabs) {
     // direct send (never sendTabMessage: that would re-inject content.js into the dashboard tab)
-    const ok = await new Promise((resolve) => {
-      try {
-        const p = extApi.tabs.sendMessage(t.id, { type: "NLM_WAKE", reason: reason }, () => {
-          resolve(!(extApi.runtime && extApi.runtime.lastError));
-        });
-        if (p && p.then) p.then(() => resolve(true)).catch(() => resolve(false));
-      } catch (e) { resolve(false); }
-    });
-    if (ok) sent++;
+    if (await sendWakeMessageToTab(t.id, reason)) sent++;
   }
   await patchState({ lastWakeAt: Date.now(), lastWakeDashboards: sent }, [
     { t: new Date().toISOString(), level: sent ? "info" : "warn",
       text: sent ? "⏰ Alarm fired - dashboard ko resume ke liye jagaya." : "⏰ Alarm fired lekin dashboard tab (localhost) khula nahi mila. Dashboard kholo, resume point saved hai." }
-  ]);
+  ]).catch(() => {});
 }
 
 try {
   if (extApi.alarms && extApi.alarms.onAlarm) {
     extApi.alarms.onAlarm.addListener((alarm) => {
       if (alarm && alarm.name === ALARM_NAME) {
-        patchState({ resumeAlarmAt: null }).then(() => wakeDashboards("alarm"));
+        patchState({ resumeAlarmAt: null }).catch(() => {}).then(() => wakeDashboards("alarm"));
       }
     });
   }
   if (extApi.runtime && extApi.runtime.onStartup) {
     extApi.runtime.onStartup.addListener(async () => {
       // alarms may be lost on browser restart: re-arm from saved state
-      const r = await getStateAndBackup();
-      const at = r.state && r.state.resumeAlarmAt;
-      if (at && at > Date.now() + 1000) extApi.alarms.create(ALARM_NAME, { when: at });
+      try {
+        const r = await getStateAndBackup();
+        const at = r.state && r.state.resumeAlarmAt;
+        if (at && at > Date.now() + 1000) extApi.alarms.create(ALARM_NAME, { when: at });
+      } catch (e) {}
     });
   }
 } catch (e) {}
+
+let activeFocusCommands = 0;
 
 function handleForwardMessage(payload, sendResponse, sender) {
   return new Promise((resolve) => {
     findNotebookLMTab().then(async (nlmTab) => {
       if (nlmTab && nlmTab.id) {
         const isCommand = payload && payload.type === "NLM_COMMAND";
+        const shouldFocus = isCommand && payload.focusTab !== false;
         const dash = sender && sender.tab ? sender.tab : null;
         let keepAlive = null;
         if (isCommand) {
           keepAlive = startKeepAlive();
           if (nlmTab.status === "loading") await waitTabComplete(nlmTab.id, 10000);
-          if (payload.focusTab !== false) await activateTab(nlmTab);
+          if (shouldFocus) {
+            activeFocusCommands++;
+            await activateTab(nlmTab);
+          }
         }
         let resp;
         try {
           resp = await sendTabMessage(nlmTab.id, payload);
         } finally {
           if (keepAlive) clearInterval(keepAlive);
-          if (isCommand && payload.focusTab !== false && dash && dash.id != null) {
-            // give the user their dashboard back
-            await sleepMs(300);
-            await activateTab(dash);
+          if (shouldFocus) {
+            activeFocusCommands = Math.max(0, activeFocusCommands - 1);
+            if (activeFocusCommands === 0 && dash && dash.id != null) {
+              // give the user their dashboard back only when no other focused command is in flight
+              await sleepMs(300);
+              if (activeFocusCommands === 0) await activateTab(dash);
+            }
           }
         }
         {
@@ -472,27 +690,25 @@ function handleForwardMessage(payload, sendResponse, sender) {
         resolve(notFound);
       }
     }).catch((err) => {
-      const errRes = { success: false, error: err.message };
+      const errRes = { success: false, error: (err && err.message) || String(err) };
       try { sendResponse(errRes); } catch (e) {}
       resolve(errRes);
     });
   });
 }
 
-const runtimeApi = (typeof browser !== "undefined" && browser.runtime) ? browser : chrome;
-
-if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
-  runtimeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+if (extApi && extApi.runtime && extApi.runtime.onMessage) {
+  extApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message && message.action === "forwardToNotebookLM") {
       const promise = handleForwardMessage(message.payload, sendResponse, sender);
-      if (typeof browser !== "undefined" && browser.runtime) {
+      if (isFirefoxBrowser) {
         return promise;
       }
       return true;
     }
     if (message && typeof message.action === "string" && (message.action.indexOf("nlmState.") === 0 || message.action.indexOf("nlmAlarm.") === 0 || message.action.indexOf("nlmDownload.") === 0)) {
       const p = handleStateAction(message).then((r) => { try { sendResponse(r); } catch (e) {} return r; });
-      if (typeof browser !== "undefined" && browser.runtime) return p;
+      if (isFirefoxBrowser) return p;
       return true;
     }
   });

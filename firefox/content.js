@@ -132,6 +132,40 @@ const NLM_LANG_PACKS = {
   let autoAiStopRequested = false;  // v7.10.0: dashboard se Stop aaya — agle checkpoint par ruk jao
   let selectedAudioFormat = "deep_dive";
 
+  function isOperationActive() {
+    return isBusy || autoAiRunning;
+  }
+
+  async function interruptiblePause(ms) {
+    let remaining = Math.max(0, Number(ms) || 0);
+    while (remaining > 0) {
+      if (autoAiStopRequested) return false;
+      const chunk = Math.min(2000, remaining);
+      await new Promise((r) => setTimeout(r, chunk));
+      remaining -= chunk;
+    }
+    return !autoAiStopRequested;
+  }
+
+  function isGeneratedArtifactRow(el) {
+    if (!el) return false;
+    const row = el.closest(".artifact-item-button, [role='listitem'], mat-list-item");
+    if (row) return true;
+    const card = el.closest(".studio-item, .artifact-card, [class*='studio-item' i]");
+    if (card) {
+      const txt = (card.innerText || card.textContent || "").toLowerCase();
+      if (/\b\d{1,2}:\d{2}(:\d{2})?\b/.test(txt)) return true;
+      for (const b of card.querySelectorAll("button, [role='button']")) {
+        const aria = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+        const bt = (b.innerText || b.textContent || "").trim().toLowerCase();
+        if (aria === "more" || _has(aria, NLM_CONFIG.words.moreOptions) || bt === "more_vert" || bt === "⋯" || bt === "…") {
+          if (!txt.includes("customize") && !txt.includes("customise")) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function isVisible(el) {
     if (!el) return false;
     if (el.closest("#nlm-mini-box")) return false;
@@ -394,31 +428,36 @@ const NLM_LANG_PACKS = {
     return null;
   }
 
-  function findStudioContainer() {
-    ensureStudioTabSelected();
+  function findStudioContainerPassive() {
     const direct = document.querySelector("section.studio-panel, .studio-panel");
     if (direct && isVisible(direct)) return direct;
 
     const allContainers = document.querySelectorAll(
-      "aside, mat-sidenav, .studio-container, .studio-panel, [role='region'], section, div"
+      "aside, mat-sidenav, .studio-container, .studio-panel, [role='region'], section"
     );
     let best = null;
     let bestArea = Infinity;
     for (const c of allContainers) {
       if (c.closest("#nlm-mini-box")) continue;
+      if (!isVisible(c)) continue;
       const rect = c.getBoundingClientRect();
-      if (rect.left >= window.innerWidth * 0.42 && rect.width > 180 && rect.width < window.innerWidth * 0.65 && rect.height > 200) {
+      if (rect.width > 160 && rect.width < window.innerWidth * 0.7 && rect.height > 200) {
         const text = (c.innerText || c.textContent || "").toLowerCase();
         if (
           (_has(text, NLM_CONFIG.words.audioOverview) && _has(text, NLM_CONFIG.words.videoOverview)) ||
-          (text.includes("studio") && text.includes("video"))
+          (text.includes("studio") && (text.includes("video") || _has(text, NLM_CONFIG.outputs.mindmap.tile)))
         ) {
           const area = rect.width * rect.height;
           if (area < bestArea) { bestArea = area; best = c; }
         }
       }
     }
-    return best || document.body;
+    return best;
+  }
+
+  function findStudioContainer() {
+    ensureStudioTabSelected();
+    return findStudioContainerPassive();
   }
 
   // Open Video Overview Customize Dialog strictly using real interactive controls
@@ -429,9 +468,14 @@ const NLM_LANG_PACKS = {
     await new Promise((r) => setTimeout(r, 250));
 
     for (let attempt = 0; attempt < 12; attempt++) {
+      if (autoAiStopRequested) return false;
       if (getActiveVideoDialog()) return true;
 
       const studio = findStudioContainer();
+      if (!studio) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
       const buttons = studio.querySelectorAll(NLM_CONFIG.selectors.clickables);
 
       let foundTrigger = null;
@@ -451,7 +495,7 @@ const NLM_LANG_PACKS = {
         }
 
         if (_has(label, NLM_CONFIG.words.customize)) {
-          const card = btn.closest(".studio-item, .artifact-card, mat-card, [ class*='video' i], div");
+          const card = btn.closest(".studio-item, .artifact-card, mat-card, [class*='video' i], .create-artifact-button-container, [role='listitem']") || btn.parentElement?.parentElement;
           const cardText = (card?.innerText || card?.textContent || "").toLowerCase();
           if (_has(cardText, NLM_CONFIG.words.video) && !_has(cardText, NLM_CONFIG.words.audio)) {
             foundTrigger = btn;
@@ -460,10 +504,11 @@ const NLM_LANG_PACKS = {
         }
       }
 
-      // Priority 2: Direct "Video Overview" / "Video" creation button in Studio
+      // Priority 2: Direct "Video Overview" / "Video" creation button in Studio (never click existing artifact rows)
       if (!foundTrigger) {
         for (const btn of buttons) {
           if (!isVisible(btn)) continue;
+          if (isGeneratedArtifactRow(btn)) continue;
           const text = (btn.innerText || btn.textContent || "").trim().toLowerCase();
           const aria = (btn.getAttribute("aria-label") || "").trim().toLowerCase();
 
@@ -568,11 +613,37 @@ const NLM_LANG_PACKS = {
 
       ta.focus?.();
       ta.click?.();
+
+      const isCE = !!(ta.isContentEditable || ta.getAttribute?.("contenteditable") === "true");
+      const opts = { bubbles: true, composed: true, cancelable: true };
+
+      if (isCE) {
+        try {
+          const sel = window.getSelection?.();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(ta);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        } catch (e) {}
+        let inserted = false;
+        try { inserted = !!document.execCommand("insertText", false, val); } catch (e) {}
+        if (!inserted || normalizeText(ta.innerText || ta.textContent || "") !== normalizeText(val)) {
+          ta.textContent = val;
+        }
+        try { ta.dispatchEvent(new InputEvent("beforeinput", { ...opts, data: val, inputType: "insertText" })); } catch (e) {}
+        try { ta.dispatchEvent(new InputEvent("input", { ...opts, data: val, inputType: "insertText" })); } catch (e) { ta.dispatchEvent(new Event("input", opts)); }
+        ta.dispatchEvent(new Event("change", opts));
+        try { window.getSelection?.()?.removeAllRanges?.(); } catch (e) {}
+        return normalizeText(ta.innerText || ta.textContent || "").length > 0;
+      }
+
       ta.value = "";
 
       // Native property setter ensures Angular/React/MatInput detects change cleanly
       try {
-        const proto = window.HTMLTextAreaElement.prototype;
+        const proto = ta.tagName === "INPUT" ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
         if (setter) {
           setter.call(ta, val);
@@ -588,23 +659,28 @@ const NLM_LANG_PACKS = {
         ta.setSelectionRange?.(val.length, val.length);
       } catch (e) {}
 
-      const opts = { bubbles: true, composed: true, cancelable: true };
       try {
         ta.dispatchEvent(new InputEvent("beforeinput", { ...opts, data: val, inputType: "insertText" }));
       } catch (e) {}
-      ta.dispatchEvent(new Event("input", opts));
+      try {
+        ta.dispatchEvent(new InputEvent("input", { ...opts, data: val, inputType: "insertText" }));
+      } catch (e) {
+        ta.dispatchEvent(new Event("input", opts));
+      }
       ta.dispatchEvent(new Event("change", opts));
-      ta.dispatchEvent(new KeyboardEvent("keydown", { ...opts, key: " " }));
-      ta.dispatchEvent(new KeyboardEvent("keyup", { ...opts, key: " " }));
 
       // Clean up any stray selection ranges so screen never turns blue
       try { window.getSelection?.()?.removeAllRanges?.(); } catch (e) {}
 
       return (ta.value || "").trim().length > 0;
     } catch (err) {
-      ta.value = val;
+      if (ta.isContentEditable || ta.getAttribute?.("contenteditable") === "true") {
+        ta.textContent = val;
+      } else {
+        ta.value = val;
+      }
       try { window.getSelection?.()?.removeAllRanges?.(); } catch (e) {}
-      return (ta.value || "").trim().length > 0;
+      return normalizeText(ta.value || ta.innerText || ta.textContent || "").length > 0;
     }
   }
 
@@ -612,16 +688,24 @@ const NLM_LANG_PACKS = {
     return (str || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
   }
 
-  function verifyVideoTopicFilled(dialog, expectedText) {
-    const ta = findVideoTopicTextarea(dialog);
-    if (!ta) return false;
-    const currentVal = normalizeText(ta.value || ta.textContent || "");
+  function verifyInputFilled(el, expectedText) {
+    if (!el) return false;
+    const isCE = !!(el.isContentEditable || el.getAttribute?.("contenteditable") === "true");
+    const currentVal = normalizeText(isCE ? (el.innerText || el.textContent || "") : (el.value || el.textContent || ""));
     if (!currentVal) return false;
     if (!expectedText || !expectedText.trim()) return true;
 
     const exp = normalizeText(expectedText);
-    const prefix = exp.substring(0, Math.min(25, exp.length));
-    return currentVal === exp || currentVal.includes(prefix);
+    if (currentVal === exp) return true;
+    if (exp.length <= 80) return currentVal.includes(exp);
+    const prefix = exp.substring(0, 60);
+    const suffix = exp.substring(exp.length - 40);
+    return currentVal.includes(prefix) && currentVal.includes(suffix) && currentVal.length >= Math.floor(exp.length * 0.9);
+  }
+
+  function verifyVideoTopicFilled(dialog, expectedText) {
+    const ta = findVideoTopicTextarea(dialog);
+    return verifyInputFilled(ta, expectedText);
   }
 
   async function fillVideoTopicAsync(promptText) {
@@ -729,6 +813,7 @@ const NLM_LANG_PACKS = {
     const t0 = Date.now();
     let last = null;
     while (Date.now() - t0 < waitMs) {
+      if (autoAiStopRequested) return { stopped: true, error: "Stopped by user." };
       const d = getDialog() || fallbackDialog;
       last = clickGenerateButtonInDialog(d, {
         allowLater: opts.allowLater,
@@ -753,6 +838,7 @@ const NLM_LANG_PACKS = {
     const t0 = Date.now();
     let closed = false;
     while (Date.now() - t0 < 10000) {
+      if (autoAiStopRequested) return { stopped: true, confirmed: false };
       await new Promise((r) => setTimeout(r, 400));
       const q = checkQuotaExhaustion(getDialog());
       if (q.exhausted) return { quotaExhausted: true, error: q.error };
@@ -763,17 +849,18 @@ const NLM_LANG_PACKS = {
       await new Promise((r) => setTimeout(r, 1500));
       const q2 = checkQuotaExhaustion(null);
       if (q2.exhausted) return { quotaExhausted: true, error: q2.error };
-      return { confirmed: true };
+      return { confirmed: isGeneratingActive() };
     }
     return { confirmed: false };
   }
 
   // Full sequence for Video (Shorts 9:16)
   async function generateVideoFlow(customTopic = null, opts = {}) {
-    if (isBusy) {
+    if (isOperationActive()) {
       return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab. Please wait and retry." };
     }
     isBusy = true;
+    autoAiStopRequested = false;
 
     try {
       const userTopic = customTopic !== null
@@ -787,6 +874,10 @@ const NLM_LANG_PACKS = {
       }
 
       const opened = await openVideoOverviewDialog();
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
       if (!opened) {
         return {
           success: false,
@@ -795,17 +886,38 @@ const NLM_LANG_PACKS = {
       }
       await new Promise((r) => setTimeout(r, 350));
 
-      const dialog = getActiveVideoDialog();
+      let dialog = getActiveVideoDialog();
       const initialQuota = checkQuotaExhaustion(dialog);
       if (initialQuota.exhausted) {
         await closeActiveDialogIfOpen();
         return { success: false, quotaExhausted: true, error: initialQuota.error };
       }
 
+      if (dialog && Array.isArray(opts.choices) && opts.choices.length) {
+        const choiceReport = await applyChoices(dialog, opts.choices);
+        dialog = getActiveVideoDialog() || dialog;
+        if (choiceReport.missing.length && !opts.allowPartialChoices) {
+          await closeActiveDialogIfOpen();
+          return { success: false, error: `Option(s) not found in Video dialog: ${choiceReport.missing.join(", ")}.`, data: choiceReport };
+        }
+      }
+
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
+
       // Select Short (9:16) format cleanly
       await ensureShortFormatSelected(dialog);
 
       const { shortBtn: curShortBtn, cinematicBtn: curCineBtn } = getFormatRadioButtons(dialog);
+      if (!curShortBtn && !curCineBtn && !opts.allowAnyFormat) {
+        await closeActiveDialogIfOpen();
+        return {
+          success: false,
+          error: "🔒 SAFETY LOCK: Short/Cinematic format radio buttons dialog mein nahi mile — generation BLOCK."
+        };
+      }
       if (curShortBtn || curCineBtn) {
         const isShortChecked = curShortBtn && isRadioSelected(curShortBtn);
         const isCineChecked = curCineBtn && isRadioSelected(curCineBtn);
@@ -818,7 +930,7 @@ const NLM_LANG_PACKS = {
           const retryShort = freshShort && isRadioSelected(freshShort);
           const retryCine = freshCine && isRadioSelected(freshCine);
 
-          if ((freshShort && !retryShort) || retryCine) {
+          if ((!freshShort && !freshCine && !opts.allowAnyFormat) || (freshShort && !retryShort) || retryCine) {
             await closeActiveDialogIfOpen();
             return {
               success: false,
@@ -826,6 +938,11 @@ const NLM_LANG_PACKS = {
             };
           }
         }
+      }
+
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
       }
 
       // Fill Custom Topic
@@ -847,6 +964,10 @@ const NLM_LANG_PACKS = {
       // Final verification before clicking Generate
       const finalDialog = getActiveVideoDialog() || dialog;
       const { shortBtn: finalShortBtn, cinematicBtn: finalCineBtn } = getFormatRadioButtons(finalDialog);
+      if (!finalShortBtn && !finalCineBtn && !opts.allowAnyFormat) {
+        await closeActiveDialogIfOpen();
+        return { success: false, error: "🔒 FINAL SAFETY LOCK: Short/Cinematic format controls gayab hain! Generation BLOCK." };
+      }
       if (finalCineBtn && isRadioSelected(finalCineBtn)) {
         await closeActiveDialogIfOpen();
         return { success: false, error: "🔒 FINAL SAFETY LOCK: Cinematic format selected hai! Generation BLOCK." };
@@ -867,8 +988,23 @@ const NLM_LANG_PACKS = {
         }
       }
 
+      if (opts.dryRun) {
+        const sel = selectedChoices(finalDialog);
+        await closeActiveDialogIfOpen();
+        return { success: true, action: "dryrun", confirmed: true, message: `Dry run Video Overview: selected = ${sel.join(" | ")}`, data: { selected: sel } };
+      }
+
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
+
       // Click Generate
       const clickedResult = await clickGenerateWithWait(getActiveVideoDialog, dialog, opts);
+      if (clickedResult?.stopped) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: clickedResult.error };
+      }
 
       if (clickedResult?.quotaExhausted) {
         await closeActiveDialogIfOpen();
@@ -885,6 +1021,9 @@ const NLM_LANG_PACKS = {
       }
 
       const conf = await confirmGenerationStarted(getActiveVideoDialog);
+      if (conf.stopped) {
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
       if (conf.quotaExhausted) {
         await closeActiveDialogIfOpen();
         return { success: false, quotaExhausted: true, error: conf.error };
@@ -923,9 +1062,14 @@ const NLM_LANG_PACKS = {
     await new Promise((r) => setTimeout(r, 250));
 
     for (let attempt = 0; attempt < 12; attempt++) {
+      if (autoAiStopRequested) return false;
       if (getActiveAudioDialog()) return true;
 
       const studio = findStudioContainer();
+      if (!studio) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
       const buttons = studio.querySelectorAll(NLM_CONFIG.selectors.clickables);
 
       let foundTrigger = null;
@@ -945,7 +1089,7 @@ const NLM_LANG_PACKS = {
         }
 
         if (_has(label, NLM_CONFIG.words.customize) || _has(label, NLM_CONFIG.words.edit)) {
-          const card = btn.closest(".studio-item, .artifact-card, mat-card, div");
+          const card = btn.closest(".studio-item, .artifact-card, mat-card, [class*='audio' i], .create-artifact-button-container, [role='listitem']") || btn.parentElement?.parentElement;
           const cardText = (card?.innerText || card?.textContent || "").toLowerCase();
           if (_has(cardText, NLM_CONFIG.words.audio) && !_has(cardText, NLM_CONFIG.words.video)) {
             foundTrigger = btn;
@@ -954,10 +1098,11 @@ const NLM_LANG_PACKS = {
         }
       }
 
-      // Priority 2: Direct "Audio Overview" button in Studio
+      // Priority 2: Direct "Audio Overview" button in Studio (never click existing artifact rows)
       if (!foundTrigger) {
         for (const btn of buttons) {
           if (!isVisible(btn)) continue;
+          if (isGeneratedArtifactRow(btn)) continue;
           const t = (btn.innerText || btn.textContent || "").trim().toLowerCase();
           const aria = (btn.getAttribute("aria-label") || "").trim().toLowerCase();
 
@@ -986,10 +1131,11 @@ const NLM_LANG_PACKS = {
   }
 
   async function generateAudioFlow(customTopic = null, opts = {}) {
-    if (isBusy) {
+    if (isOperationActive()) {
       return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab. Please wait and retry." };
     }
     isBusy = true;
+    autoAiStopRequested = false;
 
     try {
       const userTopic = (customTopic || "").trim();
@@ -1001,6 +1147,10 @@ const NLM_LANG_PACKS = {
       }
 
       const opened = await openAudioOverviewDialog();
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
       if (!opened) {
         return {
           success: false,
@@ -1009,28 +1159,67 @@ const NLM_LANG_PACKS = {
       }
       await new Promise((r) => setTimeout(r, 350));
 
-      const dialog = getActiveAudioDialog();
+      let dialog = getActiveAudioDialog();
       const initialQuota = checkQuotaExhaustion(dialog);
       if (initialQuota.exhausted) {
         await closeActiveDialogIfOpen();
         return { success: false, quotaExhausted: true, error: initialQuota.error };
       }
 
-      // Fill topic in textarea
+      if (dialog && Array.isArray(opts.choices) && opts.choices.length) {
+        const choiceReport = await applyChoices(dialog, opts.choices);
+        dialog = getActiveAudioDialog() || dialog;
+        if (choiceReport.missing.length && !opts.allowPartialChoices) {
+          await closeActiveDialogIfOpen();
+          return { success: false, error: `Option(s) not found in Audio dialog: ${choiceReport.missing.join(", ")}.`, data: choiceReport };
+        }
+      }
+
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
+
+      // Fill topic in textarea and verify
       if (userTopic && userTopic.length > 0) {
         const textareas = dialog.querySelectorAll("textarea, [contenteditable='true'], input[type='text']");
         let targetTa = null;
         for (const ta of textareas) {
           if (isVisible(ta)) { targetTa = ta; break; }
         }
-        if (targetTa) {
+        if (!targetTa) {
+          await closeActiveDialogIfOpen();
+          return { success: false, error: "🔒 PROMPT SAFETY BLOCK: Audio topic input box nahi mila." };
+        }
+        fillTextareaRockSolid(targetTa, userTopic);
+        await new Promise((r) => setTimeout(r, 250));
+        if (!verifyInputFilled(targetTa, userTopic)) {
           fillTextareaRockSolid(targetTa, userTopic);
           await new Promise((r) => setTimeout(r, 250));
+          if (!verifyInputFilled(targetTa, userTopic)) {
+            await closeActiveDialogIfOpen();
+            return { success: false, error: "🔒 PROMPT SAFETY BLOCK: Audio prompt text box mein verify nahi hua." };
+          }
         }
+      }
+
+      if (opts.dryRun) {
+        const sel = selectedChoices(dialog);
+        await closeActiveDialogIfOpen();
+        return { success: true, action: "dryrun", confirmed: true, message: `Dry run Audio Overview: selected = ${sel.join(" | ")}`, data: { selected: sel } };
+      }
+
+      if (autoAiStopRequested) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: "Stopped by user." };
       }
 
       // Click Generate
       const clickedResult = await clickGenerateWithWait(getActiveAudioDialog, dialog, opts);
+      if (clickedResult?.stopped) {
+        await closeActiveDialogIfOpen();
+        return { success: false, stopped: true, error: clickedResult.error };
+      }
 
       if (clickedResult?.quotaExhausted) {
         await closeActiveDialogIfOpen();
@@ -1043,6 +1232,9 @@ const NLM_LANG_PACKS = {
       }
 
       const conf = await confirmGenerationStarted(getActiveAudioDialog);
+      if (conf.stopped) {
+        return { success: false, stopped: true, error: "Stopped by user." };
+      }
       if (conf.quotaExhausted) {
         await closeActiveDialogIfOpen();
         return { success: false, quotaExhausted: true, error: conf.error };
@@ -1064,11 +1256,12 @@ const NLM_LANG_PACKS = {
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // first visible clickable under root whose text or aria-label contains one of the words
-  function findClickableByWords(root, words, excludeWords, maxTextLen) {
+  function findClickableByWords(root, words, excludeWords, maxTextLen, filterFn) {
     const scope = root || document;
     const maxLen = maxTextLen || 300;
     for (const el of scope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
       if (!isVisible(el)) continue;
+      if (filterFn && !filterFn(el)) continue;
       const text = (el.innerText || el.textContent || "").trim().toLowerCase();
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       if (text.length > maxLen && aria.length === 0) continue;
@@ -1168,12 +1361,14 @@ const NLM_LANG_PACKS = {
   // Notebook configuration > Configure chat : conversational style (Default / Learning guide / Custom) + response length (Default / Longer / Shorter)
   async function configureChatFlow(opts) {
     opts = opts || {};
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     try {
       const item = await openNotebookMenuItem("configure chat");
       if (!item) return { success: false, error: "Menu 'Notebook configuration > Configure chat' not found." };
       selectElementCleanly(item); await pause(1500);
+      if (autoAiStopRequested) { await closeActiveDialogIfOpen(); return { success: false, stopped: true, error: "Stopped by user." }; }
       const dlg = getActiveDialog();
       if (!dlg) return { success: false, error: "Configure chat dialog did not open." };
       const radios = Array.from(dlg.querySelectorAll("[role='radio']")).filter(isVisible);
@@ -1198,8 +1393,9 @@ const NLM_LANG_PACKS = {
     opts = opts || {};
     const q = String(opts.query || "").trim();
     if (!q) return { success: false, error: "Research needs a search query." };
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     try {
       const ta = Array.from(document.querySelectorAll("textarea")).find((t) => isVisible(t) && /discover sources|search the web|search.*sources/i.test((t.getAttribute("aria-label") || "") + " " + (t.placeholder || "")));
       if (!ta) return { success: false, error: "Source search box not found (open a notebook; the Sources panel must be expanded)." };
@@ -1213,23 +1409,29 @@ const NLM_LANG_PACKS = {
           it = Array.from(document.querySelectorAll("[role='menuitem']")).find((m) => isVisible(m) && (m.innerText || "").toLowerCase().includes(String(itemWord).toLowerCase()));
           if (!it) await pause(400);
         }
-        if (!it) { await closeActiveDialogIfOpen(); return false; }
+        if (!it) {
+          try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); } catch (e) {}
+          await pause(250);
+          return false;
+        }
         selectElementCleanly(it); await pause(800); return true;
       };
       if (opts.where && !(await chooseMenu(["web", "drive"], opts.where))) return { success: false, error: `Source type "${opts.where}" not found (Web / Drive).` };
       if (opts.depth && !(await chooseMenu(["fast research", "deep research"], opts.depth))) return { success: false, error: `Research mode "${opts.depth}" not found (Fast research / Deep Research).` };
+      if (autoAiStopRequested) return { success: false, stopped: true, error: "Stopped by user." };
       fillTextareaRockSolid(ta, q); await pause(500);
-      const go = Array.from(document.querySelectorAll("button")).find((b) => isVisible(b) && b.getAttribute("aria-label") === "Submit" && (b.innerText || "").includes("arrow_forward"));
+      const go = Array.from(document.querySelectorAll("button")).find((b) => isVisible(b) && ((b.getAttribute("aria-label") || "").toLowerCase() === "submit" || _has((b.getAttribute("aria-label") || "").toLowerCase(), NLM_CONFIG.outputs.tools.submit)) && (b.innerText || "").includes("arrow_forward"));
       if (!go) return { success: false, error: "Research submit button not found." };
       selectElementCleanly(go); await pause(2500);
       if (opts.importResults) {
         const limit = Date.now() + (/deep/i.test(opts.depth || "") ? 300000 : 90000);
         let imp = null;
         while (Date.now() < limit && !imp) {
-          imp = Array.from(document.querySelectorAll("button")).find((b) => isVisible(b) && (b.innerText || "").trim() === "Import");
-          if (!imp) await pause(3000);
+          if (autoAiStopRequested) return { success: false, stopped: true, error: "Stopped by user." };
+          imp = Array.from(document.querySelectorAll("button")).find((b) => isVisible(b) && /^(import|आयात करें|आयात)$/i.test((b.innerText || "").trim()));
+          if (!imp) await interruptiblePause(3000);
         }
-        if (!imp) return { success: true, action: "research", confirmed: true, message: "Research started but the Import button did not show up in time - press Import in NotebookLM." };
+        if (!imp) return { success: false, action: "research", confirmed: false, error: "Research started but the Import button did not show up in time - press Import in NotebookLM." };
         selectElementCleanly(imp); await pause(2500);
         return { success: true, action: "research", confirmed: true, message: `Research done and results imported as sources: ${q}` };
       }
@@ -1238,13 +1440,14 @@ const NLM_LANG_PACKS = {
   }
 
   async function generateStudioFlow(outputId, customTopic = null, opts = {}) {
-    if (isBusy) {
+    if (isOperationActive()) {
       return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab. Please wait and retry." };
     }
     const cfg = OUT[outputId];
     if (!cfg) return { success: false, error: `Output "${outputId}" is not in the NLM_CONFIG.outputs block.` };
     if (cfg.chat) return generateNoteFlow(cfg, customTopic || "", opts);
     isBusy = true;
+    autoAiStopRequested = false;
     try {
       const topic = (customTopic || "").trim();
       const pre = checkQuotaExhaustion(getActiveDialog());
@@ -1253,13 +1456,17 @@ const NLM_LANG_PACKS = {
         return { success: false, quotaExhausted: true, error: pre.error };
       }
 
-      const studio = findStudioContainer() || document;
-      const tile = findClickableByWords(studio, cfg.tile, cfg.noExclude ? null : OUT.excludeTile, 300);
+      const studio = findStudioContainer();
+      if (!studio) {
+        return { success: false, error: "Studio panel not found. Make sure a Notebook is open in NotebookLM." };
+      }
+      const tile = findClickableByWords(studio, cfg.tile, cfg.noExclude ? null : OUT.excludeTile, 300, (el) => !isGeneratedArtifactRow(el));
       if (!tile) {
         return { success: false, error: `"${cfg.label}" card not found in the Studio panel (labels/selectors: NLM_CONFIG.outputs).` };
       }
       selectElementCleanly(tile);
       await pause(1200);
+      if (autoAiStopRequested) { await closeActiveDialogIfOpen(); return { success: false, stopped: true, error: "Stopped by user." }; }
 
       let dialog = getActiveDialog();
       if (dialog && cfg.docFormat) {
@@ -1280,7 +1487,7 @@ const NLM_LANG_PACKS = {
       if (dialog && Array.isArray(opts.choices) && opts.choices.length) {
         choiceReport = await applyChoices(dialog, opts.choices);
         dialog = getActiveDialog() || dialog;
-        if (choiceReport.missing.length && choiceReport.missing.includes(opts.choices[0])) {
+        if (choiceReport.missing.length && !opts.allowPartialChoices) {
           await closeActiveDialogIfOpen();
           return { success: false, error: `Option(s) not found in the ${cfg.label} dialog: ${choiceReport.missing.join(", ")}.`, data: choiceReport };
         }
@@ -1300,9 +1507,21 @@ const NLM_LANG_PACKS = {
         const text = cfg.instruction || topic;
         if (text) {
           const ta = findVisibleTextarea(dialog);
-          if (ta) { fillTextareaRockSolid(ta, text); await pause(250); }
+          if (ta) {
+            fillTextareaRockSolid(ta, text);
+            await pause(250);
+            if (!verifyInputFilled(ta, text)) {
+              fillTextareaRockSolid(ta, text);
+              await pause(250);
+            }
+          }
         }
+        if (autoAiStopRequested) { await closeActiveDialogIfOpen(); return { success: false, stopped: true, error: "Stopped by user." }; }
         const clicked = await clickGenerateWithWait(getActiveDialog, dialog, opts);
+        if (clicked && clicked.stopped) {
+          await closeActiveDialogIfOpen();
+          return { success: false, stopped: true, error: clicked.error };
+        }
         if (clicked && clicked.quotaExhausted) {
           await closeActiveDialogIfOpen();
           return { success: false, quotaExhausted: true, error: clicked.error };
@@ -1312,6 +1531,7 @@ const NLM_LANG_PACKS = {
           return { success: false, error: `Generate button could not be clicked for ${cfg.label}.` };
         }
         const conf = await confirmGenerationStarted(getActiveDialog);
+        if (conf.stopped) return { success: false, stopped: true, error: "Stopped by user." };
         if (conf.quotaExhausted) {
           await closeActiveDialogIfOpen();
           return { success: false, quotaExhausted: true, error: conf.error };
@@ -1333,14 +1553,11 @@ const NLM_LANG_PACKS = {
   async function generateNoteFlow(cfg, question, opts) {
     const q = (question || "").trim();
     if (!q) return { success: false, error: "Notes need prompt text to ask in the chat." };
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     try {
-      const dlg = getActiveDialog();
-      let ta = null;
-      for (const el of document.querySelectorAll("textarea, [contenteditable='true'], input[type='text']")) {
-        if (isVisible(el) && !(dlg && dlg.contains(el))) ta = el;   // last visible = the chat box
-      }
+      const ta = findChatBox();
       if (!ta) return { success: false, error: `Chat box not found for ${cfg.label} (NLM_CONFIG.outputs.notes).` };
       const before = countClickableByWords(document, cfg.save);
       fillTextareaRockSolid(ta, q);
@@ -1351,12 +1568,20 @@ const NLM_LANG_PACKS = {
 
       const t0 = Date.now();
       while (Date.now() - t0 < (cfg.answerTimeoutMs || 90000)) {
-        await pause(1500);
+        if (autoAiStopRequested) return { success: false, stopped: true, error: "Stopped by user." };
+        await interruptiblePause(1500);
         if (isGeneratingActive()) continue;
         if (countClickableByWords(document, cfg.save) > before) break;
       }
-      const saveBtn = findClickableByWords(document, cfg.save, null, 60);
-      if (!saveBtn || countClickableByWords(document, cfg.save) <= before) {
+      // Pick the LAST visible "Save to note" button (newest answer), not the first (oldest)!
+      const saveBtns = Array.from(document.querySelectorAll(NLM_CONFIG.selectors.clickables)).filter((el) => {
+        if (!isVisible(el)) return false;
+        const text = (el.innerText || el.textContent || "").trim().toLowerCase();
+        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+        return (text.length <= 60 || aria.length > 0) && (_has(text, cfg.save) || _has(aria, cfg.save));
+      });
+      const saveBtn = saveBtns.length ? saveBtns[saveBtns.length - 1] : null;
+      if (!saveBtn || saveBtns.length <= before) {
         return { success: false, error: "No new chat answer with 'Save to note' appeared in time." };
       }
       selectElementCleanly(saveBtn);
@@ -1399,7 +1624,10 @@ const NLM_LANG_PACKS = {
     const dlg = getActiveDialog();
     let ta = null;
     for (const el of document.querySelectorAll("textarea, [contenteditable='true'], input[type='text']")) {
-      if (isVisible(el) && !(dlg && dlg.contains(el))) ta = el;   // last visible = the chat box
+      if (!isVisible(el)) continue;
+      if (dlg && dlg.contains(el)) continue;
+      if (el.closest("section.studio-panel, .studio-panel, [aria-label*='source' i], [class*='source-panel' i]")) continue;
+      ta = el;
     }
     return ta;
   }
@@ -1408,8 +1636,9 @@ const NLM_LANG_PACKS = {
   async function chatFlow(question, opts) {
     const q = (question || "").trim();
     if (!q) return { success: false, error: "Chat needs a question text." };
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     try {
       const ta = findChatBox();
       if (!ta) return { success: false, error: "Chat box not found (NLM_CONFIG.outputs.notes / findChatBox)." };
@@ -1423,7 +1652,8 @@ const NLM_LANG_PACKS = {
       const t0 = Date.now();
       let grew = false, stable = 0, last = before;
       while (Date.now() - t0 < limit) {
-        await pause(1500);
+        if (autoAiStopRequested) return { success: false, stopped: true, error: "Stopped by user." };
+        await interruptiblePause(1500);
         const n = document.body.innerText.length;
         const gen = isGeneratingActive();
         if (n > before + 20) grew = true;
@@ -1447,8 +1677,9 @@ const NLM_LANG_PACKS = {
     if (!v) return { success: false, error: "Add source needs a link or text." };
     const words = T.kinds[kind];
     if (!words) return { success: false, error: `Unknown source kind "${kind}" (website | youtube | text).` };
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     try {
       let dlg = getActiveDialog();
       if (!dlg) {
@@ -1458,6 +1689,7 @@ const NLM_LANG_PACKS = {
         await pause(1200);
         dlg = getActiveDialog();
       }
+      if (autoAiStopRequested) { await closeActiveDialogIfOpen(); return { success: false, stopped: true, error: "Stopped by user." }; }
       const kindBtn = findClickableByWords(dlg || document, words, null, 120);
       if (!kindBtn) { await closeActiveDialogIfOpen(); return { success: false, error: `Source type "${kind}" not found in the add-source dialog (NLM_CONFIG.outputs.tools.kinds).` }; }
       selectElementCleanly(kindBtn);
@@ -1472,12 +1704,19 @@ const NLM_LANG_PACKS = {
       selectElementCleanly(sub);
       const t0 = Date.now();
       while (Date.now() - t0 < ((opts && opts.sourceTimeoutMs) || 30000)) {
-        await pause(1000);
+        if (autoAiStopRequested) { await closeActiveDialogIfOpen(); return { success: false, stopped: true, error: "Stopped by user." }; }
+        await interruptiblePause(1000);
         if (!getActiveDialog()) break;
         const q = checkQuotaExhaustion(getActiveDialog());
-        if (q.exhausted) return { success: false, quotaExhausted: true, error: q.error };
+        if (q.exhausted) {
+          await closeActiveDialogIfOpen();
+          return { success: false, quotaExhausted: true, error: q.error };
+        }
       }
       if (getActiveDialog()) return { success: false, error: "Add-source dialog did not close: source may not be added. Check NotebookLM." };
+      await pause(800);
+      const postQ = checkQuotaExhaustion(null);
+      if (postQ.exhausted) return { success: false, quotaExhausted: true, error: postQ.error };
       return { success: true, action: "source", confirmed: true, message: `Source added (${kind}).` };
     } finally {
       isBusy = false;
@@ -1491,8 +1730,9 @@ const NLM_LANG_PACKS = {
     const T = NLM_CONFIG.outputs.tools;
     const list = (names || []).map((s) => String(s).toLowerCase().trim()).filter(Boolean);
     if (!list.length) return { success: false, error: "Language name missing." };
-    if (isBusy) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Busy: previous command is still running in NotebookLM tab." };
     isBusy = true;
+    autoAiStopRequested = false;
     const realClick = (el) => {
       if (!el) return false;
       try {
@@ -1653,26 +1893,46 @@ const NLM_LANG_PACKS = {
     if (!btn) return { ok: false, error: "'View prompt' button nahi mila — Short ka detail panel khula hai na?" };
     return readPromptFromDialogButton(btn);
   }
+  function findDetailMoreButton() {
+    const studioScope = findStudioContainerPassive() || document;
+    for (const el of studioScope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+      if (!isVisible(el)) continue;
+      if (el.closest("[aria-label*='source' i], [class*='source-panel' i], [class*='sources' i], .artifact-item-button, [role='listitem']")) continue;
+      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+      const t = (el.innerText || el.textContent || "").trim().toLowerCase();
+      if (aria.includes("settings") || aria.includes("collapse") || aria.includes("expand") || aria.includes("notebook configuration")) continue;
+      if (aria === "more" || aria.includes("more option") || aria.includes("more action") || t === "more_vert" || t === "\u22ef" || t === "\u2026") return el;
+    }
+    return null;
+  }
   function findHeaderDownloadButton() {
-    for (const el of document.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+    const scope = findStudioContainerPassive() || document;
+    for (const el of scope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
       if (!isVisible(el)) continue;
       if (el.closest(".cdk-overlay-container, [role='menu'], mat-menu")) continue; // menu items are the fallback, not the header
       const t = (el.innerText || el.textContent || "").trim().toLowerCase();
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
-      if (t === "download" || aria === "download") return el;
+      if (NLM_CONFIG.words.download.some((w) => t === w || aria === w)) return el;
     }
     return null;
   }
   // v7.10.0: moreBtnOverride = is artifact ki row ka 3-dot button (audio ke liye: Download sirf row ke
   // menu mein hota hai, header mein nahi — 27 Nov 2026 live check). Override mile to wahi menu kholo.
-  async function clickDownloadButton(moreBtnOverride) {
-    const btn = findHeaderDownloadButton();
-    if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
+  async function clickDownloadButton(moreBtnOverride, itemType) {
+    if (String(itemType || "").toLowerCase() !== "audio") {
+      const btn = findHeaderDownloadButton();
+      if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
+    }
     // Fallback (Rocky: kabhi 3-dot mein aata hai): open the ... menu, then Download inside it.
     let more = (moreBtnOverride && isVisible(moreBtnOverride)) ? moreBtnOverride : null;
+    if (!more) more = findDetailMoreButton();
+    if (!more && String(itemType || "").toLowerCase() === "audio") {
+      const btn = findHeaderDownloadButton();
+      if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
+    }
     if (!more) {
-      const studioScope = findStudioContainer();
-      for (const el of (studioScope || document).querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+      const studioScope = findStudioContainerPassive() || document;
+      for (const el of studioScope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
         if (!isVisible(el)) continue;
         if (el.closest("[aria-label*='source' i], [class*='source-panel' i], [class*='sources' i]")) continue;
         const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
@@ -1685,7 +1945,11 @@ const NLM_LANG_PACKS = {
     await pause(900);
     const menu = document.querySelector(".cdk-overlay-container") || document;
     const inMenu = findClickableByWords(menu, NLM_CONFIG.words.download, null, 120);
-    if (!inMenu || isElementDisabled(inMenu)) { await closeActiveDialogIfOpen(); return { ok: false, error: "3-dot menu khula, par usme Download nahi mila." }; }
+    if (!inMenu || isElementDisabled(inMenu)) {
+      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); } catch (e) {}
+      await pause(300);
+      return { ok: false, error: "3-dot menu khula, par usme Download nahi mila." };
+    }
     selectElementCleanly(inMenu);
     return { ok: true, location: "3-dot menu" };
   }
@@ -1717,8 +1981,12 @@ const NLM_LANG_PACKS = {
     if (saveBtn && !isElementDisabled(saveBtn)) selectElementCleanly(saveBtn);
     else inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
     try { inp.blur(); } catch (e) {}
-    await pause(900);
+    await pause(1200);
     await closeActiveDialogIfOpen();
+    await pause(300);
+    if (findArtifactTitleField() && readArtifactTitle() !== newTitle) {
+      return { ok: false, error: "3-dot Rename ke baad bhi title save nahi hua." };
+    }
     return { ok: true };
   }
   function formatShortArtifactTitle(match, itemType) {
@@ -1730,6 +1998,26 @@ const NLM_LANG_PACKS = {
       : ((String(match.title || "").match(/\d+/) || [])[0] || "");
     if (num) return isAudio ? `Episode-${num}` : `Shorts-${num}`;
     return String(match.title || "").trim();
+  }
+
+  function sendPrepareDownloadMessage(folder, filename) {
+    return new Promise((resolve) => {
+      try {
+        const isFx = typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage;
+        const rt = isFx ? browser.runtime : (typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime : null);
+        if (!rt || !rt.sendMessage) return resolve(false);
+        const payload = { action: "nlmDownload.prepare", folder: folder || "", filename: filename || "" };
+        if (isFx) {
+          Promise.resolve(rt.sendMessage(payload)).then(() => resolve(true)).catch(() => resolve(false));
+        } else {
+          let done = false;
+          const timer = setTimeout(() => { if (!done) { done = true; resolve(false); } }, 1500);
+          rt.sendMessage(payload, () => {
+            if (!done) { done = true; clearTimeout(timer); resolve(true); }
+          });
+        }
+      } catch (e) { resolve(false); }
+    });
   }
 
   // v7.10.0: core bina isBusy guard ke — manual renameDownloadFlow (guard ke saath) aur AI Auto pass
@@ -1753,9 +2041,12 @@ const NLM_LANG_PACKS = {
           await pause(1500);
           renamed = readArtifactTitle() === newTitle;
         }
-        if (!renamed && opts.moreBtn) {
-          const viaMenu = await renameViaMoreMenu(opts.moreBtn, newTitle);
-          if (viaMenu.ok) renamed = true;
+        if (!renamed) {
+          const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn)) ? opts.moreBtn : findDetailMoreButton();
+          if (fallbackMore) {
+            const viaMenu = await renameViaMoreMenu(fallbackMore, newTitle);
+            if (viaMenu.ok) renamed = true;
+          }
         }
         if (!renamed) {
           return { success: false, error: set.ok ? "Title field mein naya naam likha, par save nahi hua." : set.error, data: { oldTitle, matchedTitle: newTitle, matchedNumber: match.number } };
@@ -1763,25 +2054,20 @@ const NLM_LANG_PACKS = {
       }
       let dl = null;
       if (opts.download !== false) {
-        try {
-          const rt = (typeof browser !== "undefined" && browser.runtime) ? browser.runtime : (typeof chrome !== "undefined" ? chrome.runtime : null);
-          if (rt && rt.sendMessage) {
-            const p = rt.sendMessage({ action: "nlmDownload.prepare", folder: opts.downloadFolder || "", filename: newTitle });
-            if (p && p.then) await p.catch(() => {});
-            else await pause(120);
-          }
-        } catch (e) {}
-        dl = await clickDownloadButton(opts.moreBtn || null);
+        await sendPrepareDownloadMessage(opts.downloadFolder || "", newTitle);
+        await pause(200);
+        dl = await clickDownloadButton(opts.moreBtn || null, opts.itemType);
         if (!dl.ok) return { success: false, error: dl.error, data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
-        await pause(1200);
+        await pause(2000);
       }
       return { success: true, action: "rename_download", message: `Rename + Download ho gaya: "${oldTitle}" -> "${newTitle}"${dl ? ` (Download: ${dl.location}).` : " (sirf rename)."}`, data: { oldTitle, newTitle, matchedNumber: match.number, renamed, downloadLocation: dl ? dl.location : null } };
     }
   }
   async function renameDownloadFlow(prompts, opts) {
     opts = opts || {};
-    if (isBusy) return { success: false, error: "Extension abhi busy hai — pehla kaam khatam hone do." };
+    if (isOperationActive()) return { success: false, busy: true, error: "Extension abhi busy hai — pehla kaam khatam hone do." };
     isBusy = true;
+    autoAiStopRequested = false;
     try { return await renameDownloadCore(prompts, opts); } finally { isBusy = false; }
   }
 
@@ -1839,11 +2125,33 @@ const NLM_LANG_PACKS = {
     }
     return lines[0] || "";
   }
+  function classifyArtifactType(row, title) {
+    // Strip the user/generated title before keyword-matching so a video titled "Brief History..." is not misclassified as audio.
+    const raw = (row.innerText || row.textContent || "").trim();
+    const titleLow = String(title || "").trim().toLowerCase();
+    let meta = raw.toLowerCase();
+    if (titleLow && meta.includes(titleLow)) {
+      meta = meta.replace(titleLow, " ");
+    }
+    const html = (row.innerHTML || "").toLowerCase();
+    if (/audio_spark|headphones|volume_up|graphic_eq/.test(html) || /\b(audio overview|deep dive|critique|debate|the brief)\b/i.test(meta)) {
+      return "audio";
+    }
+    if (/video_spark|videocam|movie|smart_display|play_circle/.test(html) || /\b(video overview|explainer|cinematic|bite-sized|9:16)\b/i.test(meta)) {
+      return "video";
+    }
+    if (/\baudio\b/i.test(meta)) return "audio";
+    if (/\b(video|short)\b/i.test(meta)) return "video";
+    return "unknown";
+  }
+
   function listStudioArtifactsSync() {
     const studio = findStudioContainer();
-    const scope = studio || document;
+    const scope = studio || findStudioContainerPassive();
     const items = [];
+    if (!scope) return { items: items, excludedCustomize: 0 };
     const seenRows = new Set();
+    const occCounts = new Map();
     let excludedCustomize = 0;
     for (const btn of scope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
       if (!isVisible(btn)) continue;
@@ -1864,34 +2172,70 @@ const NLM_LANG_PACKS = {
       const text = (row.innerText || row.textContent || "").trim();
       if (!text) continue;
       const low = text.toLowerCase();
-      if (low.includes("customize") || low.includes("customise")) { excludedCustomize++; continue; } // create-tile, artifact nahi
       const titleEl = row.querySelector("[data-testid='artifact-title']");
+      const hasDuration = /\b\d{1,2}:\d{2}(:\d{2})?\b/.test(low);
+      if ((low.includes("customize") || low.includes("customise")) && !titleEl && !hasDuration) {
+        excludedCustomize++;
+        continue; // create-tile, artifact nahi
+      }
       const title = (titleEl ? (titleEl.innerText || titleEl.textContent || "").trim() : "") || extractRowTitle(text);
       if (!title) continue;
-      const type = /audio|deep dive|critique|debate|brief/i.test(low) ? "audio" : (/video|short|explainer|cinematic/i.test(low) ? "video" : "unknown");
-      items.push({ rowEl: row, title: title, type: type, moreBtn: btn });
+      const type = classifyArtifactType(row, title);
+      const occKey = type + "|" + title;
+      const occurrence = occCounts.get(occKey) || 0;
+      occCounts.set(occKey, occurrence + 1);
+      items.push({ rowEl: row, title: title, type: type, occurrence: occurrence, moreBtn: btn });
     }
     return { items: items, excludedCustomize: excludedCustomize };
   }
-  // List render hone ke liye pehle neeche-upar scroll karo (virtualized list ke rows tabhi DOM mein aate hain).
+  // List render hone ke liye top se bottom step-scroll karke har step par visible rows collect karo
+  // (virtualized list mein scrollTop = 0 karne par neeche ke rows unmount ho sakte hain).
   async function listStudioArtifacts() {
     const studio = findStudioContainer();
     let scroller = studio;
+    const collected = [];
+    const seenEls = new Set();
+    const occCounts = new Map();
+    const collectNow = () => {
+      const snap = listStudioArtifactsSync();
+      for (const it of snap.items) {
+        if (seenEls.has(it.rowEl)) continue;
+        seenEls.add(it.rowEl);
+        const occKey = it.type + "|" + it.title;
+        const occ = occCounts.get(occKey) || 0;
+        occCounts.set(occKey, occ + 1);
+        it.occurrence = occ;
+        collected.push(it);
+      }
+      return snap.excludedCustomize;
+    };
+    let excludedCustomize = 0;
     try {
-      if (studio && studio !== document.body) {
+      if (studio) {
         const inner = Array.from(studio.querySelectorAll("*")).find((el) => el.scrollHeight > el.clientHeight + 24 && isVisible(el));
         if (inner) scroller = inner;
       }
-      if (scroller && scroller !== document.body && typeof scroller.scrollTop === "number") scroller.scrollTop = scroller.scrollHeight;
-      else window.scrollTo(0, document.body ? document.body.scrollHeight : 0);
-    } catch (e) {}
-    await pause(700);
-    try {
-      if (scroller && scroller !== document.body && typeof scroller.scrollTop === "number") scroller.scrollTop = 0;
-      else window.scrollTo(0, 0);
-    } catch (e) {}
-    await pause(400);
-    return listStudioArtifactsSync();
+      if (scroller && typeof scroller.scrollTop === "number" && scroller.scrollHeight > scroller.clientHeight + 24) {
+        scroller.scrollTop = 0;
+        await pause(350);
+        excludedCustomize = collectNow();
+        const step = Math.max(200, Math.floor((scroller.clientHeight || 400) * 0.75));
+        const maxTop = scroller.scrollHeight - scroller.clientHeight;
+        for (let y = step; y <= maxTop + step; y += step) {
+          scroller.scrollTop = Math.min(y, maxTop);
+          await pause(300);
+          excludedCustomize = Math.max(excludedCustomize, collectNow());
+          if (y >= maxTop) break;
+        }
+        scroller.scrollTop = 0;
+        await pause(250);
+      } else {
+        excludedCustomize = collectNow();
+      }
+    } catch (e) {
+      excludedCustomize = collectNow();
+    }
+    return { items: collected, excludedCustomize: excludedCustomize };
   }
 
   async function openStudioArtifact(item) {
@@ -1900,10 +2244,19 @@ const NLM_LANG_PACKS = {
     let row = item.rowEl;
     if (!row || !row.isConnected) {
       let fresh = null;
-      for (let w = 0; w < 10 && !fresh; w++) {
+      for (let w = 0; w < 6 && !fresh; w++) {
         const cur = listStudioArtifactsSync().items;
-        fresh = cur.find((it) => it.title === item.title && it.type === item.type)
-          || cur.find((it) => it.title === item.title);
+        const matches = cur.filter((it) => it.title === item.title && it.type === item.type);
+        if (matches.length) {
+          fresh = matches[item.occurrence || 0] || matches[0];
+        } else {
+          fresh = cur.find((it) => it.title === item.title);
+        }
+        if (!fresh && w === 2) {
+          const full = (await listStudioArtifacts()).items;
+          const fMatches = full.filter((it) => it.title === item.title && it.type === item.type);
+          fresh = fMatches.length ? (fMatches[item.occurrence || 0] || fMatches[0]) : full.find((it) => it.title === item.title);
+        }
         if (!fresh) await pause(400);
       }
       if (!fresh) return { ok: false, error: "Studio list dobara render hui aur ye item wapas nahi mila (title: " + item.title + ")." };
@@ -2003,22 +2356,33 @@ const NLM_LANG_PACKS = {
     opts = opts || {};
     const pollMs = opts.pollMs || 120000;
     const maxMs = opts.maxMs || 2 * 60 * 60 * 1000;
+    const beforeCount = typeof opts.beforeCount === "number" ? opts.beforeCount : null;
+    const beforeTitleSet = Array.isArray(opts.beforeTitles) ? new Set(opts.beforeTitles) : null;
     const t0 = Date.now();
-    let idleStreak = 0, sawGenerating = false, polls = 0;
+    let idleStreak = 0, sawGenerating = false, sawNewArtifact = false, polls = 0;
     while (Date.now() - t0 < maxMs) {
       if (autoAiStopRequested) return { ready: false, stopped: true, polls: polls, waitedMs: Date.now() - t0 };
       const q = checkQuotaExhaustion(null);
       if (q.exhausted) return { ready: false, quota: true, quotaError: q.error, polls: polls, waitedMs: Date.now() - t0 };
       const gen = isGeneratingActive();
       polls++;
+      if (!gen && !sawGenerating && beforeCount !== null) {
+        try {
+          const cur = listStudioArtifactsSync().items;
+          if (cur.length > beforeCount || (beforeTitleSet && cur.some((it) => !beforeTitleSet.has(it.title)))) {
+            sawNewArtifact = true;
+          }
+        } catch (e) {}
+      }
       if (gen) { sawGenerating = true; idleStreak = 0; }
       else {
         idleStreak++;
-        if ((sawGenerating || Date.now() - t0 >= 30 * 60 * 1000) && idleStreak >= 2) {
-          return { ready: true, polls: polls, waitedMs: Date.now() - t0, sawGenerating: sawGenerating };
+        if ((sawGenerating || sawNewArtifact || Date.now() - t0 >= 30 * 60 * 1000) && idleStreak >= 2) {
+          return { ready: true, polls: polls, waitedMs: Date.now() - t0, sawGenerating: sawGenerating, sawNewArtifact: sawNewArtifact };
         }
       }
-      await pause(pollMs);
+      const ok = await interruptiblePause(pollMs);
+      if (!ok || autoAiStopRequested) return { ready: false, stopped: true, polls: polls, waitedMs: Date.now() - t0 };
     }
     return { ready: false, timedOut: true, polls: polls, waitedMs: Date.now() - t0, sawGenerating: sawGenerating };
   }
@@ -2027,32 +2391,45 @@ const NLM_LANG_PACKS = {
   const AUTO_AI_KEY = "nlm_auto_ai";
   function autoAiStorageApi() {
     try {
-      if (typeof browser !== "undefined" && browser.storage && browser.storage.local) return browser.storage.local;
-      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) return chrome.storage.local;
+      if (typeof browser !== "undefined" && browser.storage && browser.storage.local) return { api: browser.storage.local, isFx: true };
+      if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) return { api: chrome.storage.local, isFx: false };
     } catch (e) {}
     return null;
   }
   async function saveAutoAiState(state) {
     try { window.__nlmAutoAiState = state; } catch (e) {}
     try {
-      const api = autoAiStorageApi();
-      if (!api) return false;
+      const store = autoAiStorageApi();
+      if (!store) return false;
       const obj = {}; obj[AUTO_AI_KEY] = state;
-      const r = api.set(obj, () => {});
-      if (r && r.then) await r;
-      return true;
+      if (store.isFx) {
+        await store.api.set(obj);
+        return true;
+      }
+      return await new Promise((resolve) => {
+        try {
+          store.api.set(obj, () => {
+            if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.lastError) return resolve(false);
+            resolve(true);
+          });
+        } catch (e) { resolve(false); }
+      });
     } catch (e) { return false; }
   }
   async function loadAutoAiState() {
     try {
-      const api = autoAiStorageApi();
-      if (api) {
-        const res = await new Promise((resolve) => {
-          try {
-            const r = api.get(AUTO_AI_KEY, (out) => resolve(out || {}));
-            if (r && r.then) r.then((out) => resolve(out || {})).catch(() => resolve({}));
-          } catch (e) { resolve({}); }
-        });
+      const store = autoAiStorageApi();
+      if (store) {
+        const res = store.isFx
+          ? await store.api.get(AUTO_AI_KEY).catch(() => ({}))
+          : await new Promise((resolve) => {
+              try {
+                store.api.get(AUTO_AI_KEY, (out) => {
+                  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.lastError) return resolve({});
+                  resolve(out || {});
+                });
+              } catch (e) { resolve({}); }
+            });
         if (res && res[AUTO_AI_KEY]) return res[AUTO_AI_KEY];
       }
     } catch (e) {}
@@ -2091,7 +2468,6 @@ const NLM_LANG_PACKS = {
     const doneTitleKeys = resumeSets.doneTitleKeys;
     const skipTitleKeys = resumeSets.skipTitleKeys;
     const listed = await listStudioArtifacts();
-    const seenTitles = new Set();   // khole gaye items (original title se — rename ke baad title badal jata hai)
     const doneNumbers = new Set();  // jin prompt numbers ka faisla ho gaya
     for (const item of listed.items) {
       if (autoAiStopRequested) {
@@ -2104,7 +2480,8 @@ const NLM_LANG_PACKS = {
         return { outcome: "quota", quotaError: q.error || "" };
       }
       const key = item.type + "|" + item.title;
-      if (skipTitleKeys.has(key)) continue; // pichle run mein prompt match nahi hua tha — dobara mat kholo
+      // Default titles ("Video Overview", "Untitled", etc.) can repeat across multiple new items — never skip by title alone
+      if (!isDefaultTitle(item.title) && skipTitleKeys.has(key)) continue;
       // Title pehle se kisi bheje gaye prompt ke sahi short title jaisa hai — kholo mat, done mano.
       const titleMatch = sent.find((p) => {
         const ft = formatShortArtifactTitle(p, item.type);
@@ -2128,7 +2505,6 @@ const NLM_LANG_PACKS = {
         await save({});
         continue;
       }
-      seenTitles.add(key);
       const opened = await openStudioArtifact(item);
       if (!opened.ok) {
         state.counts.failed++;
@@ -2154,7 +2530,7 @@ const NLM_LANG_PACKS = {
           if (cls.reason === "done") state.counts.done++; else state.counts.skipped++;
           record({ title: item.title, type: item.type, number: cls.matchedNumber !== undefined ? cls.matchedNumber : null, result: cls.reason === "done" ? "done" : "skipped", reason: cls.detail });
           if (cls.reason === "done") doneTitleKeys.add(item.type + "|" + item.title);
-          else skipTitleKeys.add(key);
+          else if (!isDefaultTitle(item.title)) skipTitleKeys.add(key);
           continue;
         }
         if (autoAiStopRequested) {
@@ -2184,7 +2560,7 @@ const NLM_LANG_PACKS = {
   // ---- AI Auto orchestrator: EK batch ke liye (wait + rename/download pass) ----
   async function autoAiFlow(prompts, opts) {
     opts = opts || {};
-    if (autoAiRunning) return { success: false, error: "AI Auto pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
+    if (isOperationActive()) return { success: false, busy: true, error: "AI Auto ya koi aur command pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
     autoAiRunning = true;
     autoAiStopRequested = false;
     const sent = Array.isArray(prompts) ? prompts.filter((p) => p && p.prompt) : [];
@@ -2200,48 +2576,53 @@ const NLM_LANG_PACKS = {
       sentNumbers: Array.isArray(opts.sentNumbers) && opts.sentNumbers.length ? opts.sentNumbers : sent.map((p) => p.number),
       sentAt: Date.now(), status: "waiting",
       counts: { sent: sent.length, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
-      items: [], quotaError: "", nextResumeAt: null, updatedAt: Date.now()
+      items: [], quotaError: "", error: "", message: "", nextResumeAt: null, updatedAt: Date.now()
     };
     const save = async (patch) => { Object.assign(state, patch, { updatedAt: Date.now() }); await saveAutoAiState(state); return state; };
     const record = (entry) => { state.items.push(entry); };
     try {
       if (!sent.length) {
-        await save({ status: "no-send" });
-        return { success: false, error: "Is batch mein koi prompt bheja nahi gaya — pehle Auto-Batch se prompts bhejo.", data: state };
+        const msg = "Is batch mein koi prompt bheja nahi gaya — pehle Auto-Batch se prompts bhejo.";
+        await save({ status: "no-send", error: msg });
+        return { success: false, error: msg, data: state };
       }
       await save({ status: "waiting" });
       const before = await listStudioArtifacts();
       state.beforeCount = before.items.length;
       state.beforeTitles = before.items.slice(0, 50).map((it) => it.title);
       await save({});
-      const wait = await waitForGenerationDone({ pollMs: 120000, maxMs: 2 * 60 * 60 * 1000 });
+      const wait = await waitForGenerationDone({ pollMs: 120000, maxMs: 2 * 60 * 60 * 1000, beforeCount: state.beforeCount, beforeTitles: state.beforeTitles });
       if (wait.stopped) {
-        await save({ status: "stopped" });
-        return { success: false, error: "AI Auto user ne roka.", data: state };
+        const msg = "AI Auto user ne roka.";
+        await save({ status: "stopped", error: msg });
+        return { success: false, stopped: true, error: msg, data: state };
       }
       if (wait.quota) {
-        await save({ status: "quota", quotaError: wait.quotaError || "" });
-        return { success: false, quotaExhausted: true, error: wait.quotaError || "AI usage limit reached.", data: state };
+        const msg = wait.quotaError || "AI usage limit reached.";
+        await save({ status: "quota", quotaError: msg, error: msg });
+        return { success: false, quotaExhausted: true, error: msg, data: state };
       }
       if (!wait.ready) {
-        await save({ status: "timeout" });
-        return { success: false, error: "2 ghante wait karne par bhi generation khatam nahi hui (" + wait.polls + " baar check kiya) — baad mein dobara chalao, rename pass usi batch par dobara chalega.", data: state };
+        const msg = "2 ghante wait karne par bhi generation khatam nahi hui (" + wait.polls + " baar check kiya) — baad mein dobara chalao, rename pass usi batch par dobara chalega.";
+        await save({ status: "timeout", error: msg });
+        return { success: false, error: msg, data: state };
       }
       await save({ status: "renaming" });
       const pass = await autoAiRenamePass(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", batchTypes: batchTypes, resumeKeys: null }, state, save, record);
       if (pass.outcome === "stopped") {
-        await save({ status: "stopped" });
-        return { success: false, error: "AI Auto user ne roka.", data: state };
+        const msg = "AI Auto user ne roka.";
+        await save({ status: "stopped", error: msg });
+        return { success: false, stopped: true, error: msg, data: state };
       }
       if (pass.outcome === "quota") {
-        await save({ status: "quota", quotaError: pass.quotaError || "" });
-        return { success: false, quotaExhausted: true, error: pass.quotaError || "AI usage limit reached.", data: state };
+        const msg = pass.quotaError || "AI usage limit reached.";
+        await save({ status: "quota", quotaError: msg, error: msg });
+        return { success: false, quotaExhausted: true, error: msg, data: state };
       }
-      await save({ status: "done" });
       const c = state.counts;
-      return { success: true, action: "auto_ai",
-        message: "AI Auto poora hua: " + c.checked + " check kiye, " + c.renamed + " rename + " + c.downloaded + " download, " + c.done + " pehle se done, " + c.skipped + " skip, " + c.failed + " fail.",
-        data: state };
+      const doneMsg = "AI Auto poora hua: " + c.checked + " check kiye, " + c.renamed + " rename + " + c.downloaded + " download, " + c.done + " pehle se done, " + c.skipped + " skip, " + c.failed + " fail.";
+      await save({ status: "done", message: doneMsg, error: "" });
+      return { success: true, action: "auto_ai", message: doneMsg, data: state };
     } finally { autoAiRunning = false; }
   }
 
@@ -2256,17 +2637,18 @@ const NLM_LANG_PACKS = {
   // hai (tab tak bane naye items bhi aa jayein).
   async function autoAiExistingFlow(prompts, opts) {
     opts = opts || {};
-    if (autoAiRunning) return { success: false, error: "AI Auto pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
+    if (isOperationActive()) return { success: false, busy: true, error: "AI Auto ya koi aur command pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
     autoAiRunning = true;
     autoAiStopRequested = false;
     const all = Array.isArray(prompts) ? prompts.filter((p) => p && p.prompt && String(p.prompt).trim()) : [];
     try {
       if (!all.length) {
+        const msg = "Dashboard mein koi prompt nahi hai — pehle prompts paste karo, phir dobara chalao.";
         const empty = { mode: "existing", batchStart: null, batchEnd: null, sentNumbers: [], sentAt: Date.now(), status: "no-prompts",
           counts: { sent: 0, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
-          items: [], quotaError: "", nextResumeAt: null, updatedAt: Date.now() };
+          items: [], quotaError: "", error: msg, message: "", nextResumeAt: null, updatedAt: Date.now() };
         await saveAutoAiState(empty);
-        return { success: false, error: "Dashboard mein koi prompt nahi hai — pehle prompts paste karo, phir dobara chalao.", data: empty };
+        return { success: false, error: msg, data: empty };
       }
       const prev = await loadAutoAiState();
       const resume = prev && prev.mode === "existing" && (prev.status === "stopped" || prev.status === "quota" || prev.status === "renaming") && Array.isArray(prev.items);
@@ -2280,7 +2662,7 @@ const NLM_LANG_PACKS = {
           mode: "existing", batchStart: null, batchEnd: null,
           sentNumbers: all.map((p) => p.number), sentAt: Date.now(), status: "renaming",
           counts: { sent: all.length, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
-          items: [], quotaError: "", nextResumeAt: null, updatedAt: Date.now()
+          items: [], quotaError: "", error: "", message: "", nextResumeAt: null, updatedAt: Date.now()
         };
       }
       state.mode = "existing";
@@ -2288,108 +2670,37 @@ const NLM_LANG_PACKS = {
       state.counts.sent = all.length;
       const save = async (patch) => { Object.assign(state, patch, { updatedAt: Date.now() }); await saveAutoAiState(state); return state; };
       const record = (entry) => { state.items.push(entry); };
-      await save({ status: "renaming" });
+      await save({ status: "renaming", error: "", message: "" });
       const pass = await autoAiRenamePass(all, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", batchTypes: null, resumeKeys: null }, state, save, record);
       if (pass.outcome === "stopped") {
-        await save({ status: "stopped" });
-        return { success: false, error: "Bane hue items wala pass user ne roka.", data: state };
+        const msg = "Bane hue items wala pass user ne roka.";
+        await save({ status: "stopped", error: msg });
+        return { success: false, stopped: true, error: msg, data: state };
       }
       if (pass.outcome === "quota") {
-        await save({ status: "quota", quotaError: pass.quotaError || "" });
-        return { success: false, quotaExhausted: true, error: pass.quotaError || "AI usage limit reached.", data: state };
+        const msg = pass.quotaError || "AI usage limit reached.";
+        await save({ status: "quota", quotaError: msg, error: msg });
+        return { success: false, quotaExhausted: true, error: msg, data: state };
       }
-      await save({ status: "done" });
       const c = state.counts;
-      return { success: true, action: "auto_ai_existing",
-        message: "Bane hue items poora hua: " + c.checked + " check kiye, " + c.renamed + " rename + " + c.downloaded + " download, " + c.done + " pehle se done, " + c.skipped + " skip, " + c.failed + " fail.",
-        data: state };
+      const doneMsg = "Bane hue items poora hua: " + c.checked + " check kiye, " + c.renamed + " rename + " + c.downloaded + " download, " + c.done + " pehle se done, " + c.skipped + " skip, " + c.failed + " fail.";
+      await save({ status: "done", message: doneMsg, error: "" });
+      return { success: true, action: "auto_ai_existing", message: doneMsg, data: state };
     } finally { autoAiRunning = false; }
   }
 
-  // v5.1.0: Google pages enforce Trusted Types; a plain innerHTML string throws "requires 'TrustedHTML' assignment" and the box never appears.
-  function nlmTrusted(html) {
-    try {
-      if (window.trustedTypes && window.trustedTypes.createPolicy) {
-        if (!window.__nlmPolicy) window.__nlmPolicy = window.trustedTypes.createPolicy("nlm-studio-hub", { createHTML: (s) => s });
-        return window.__nlmPolicy.createHTML(html);
-      }
-    } catch (e) {}
-    return html;
-  }
-
-  function createBox() {
-    if (document.getElementById("nlm-mini-box")) return;
-
-    const box = document.createElement("div");
-    box.id = "nlm-mini-box";
-
-    box.innerHTML = nlmTrusted(`
-      <div class="nlm-box-header" id="nlm-box-header">
-        <span class="nlm-box-title">⚡ Quick Studio</span>
-        <button class="nlm-box-close" id="nlm-btn-close" title="Close">✕</button>
-      </div>
-      <div class="nlm-format-pills" id="nlm-video-pills">
-        <button class="nlm-pill-btn active" data-fmt="short" disabled>🔒 Shorts (9:16) Only</button>
-      </div>
-      <input type="text" id="nlm-input-topic" class="nlm-topic-input" placeholder="Type topic/prompt here..." />
-      <button id="nlm-btn-action" class="nlm-action-btn video-mode">
-        <span>▶ Generate Short</span>
-      </button>
-    `);
-
-    document.body.appendChild(box);
-
-    document.getElementById("nlm-btn-close").addEventListener("click", () => {
-      box.remove();
-    });
-
-    const actionBtn = document.getElementById("nlm-btn-action");
-    let isDragging = false;
-    let startX, startY, initialLeft, initialTop;
-    const header = document.getElementById("nlm-box-header");
-
-    header.addEventListener("mousedown", (e) => {
-      isDragging = true;
-      startX = e.clientX;
-      startY = e.clientY;
-      const rect = box.getBoundingClientRect();
-      initialLeft = rect.left;
-      initialTop = rect.top;
-      header.style.cursor = "grabbing";
-    });
-
-    document.addEventListener("mousemove", (e) => {
-      if (!isDragging) return;
-      const dx = e.clientX - startX;
-      const dy = e.clientY - startY;
-      box.style.left = `${initialLeft + dx}px`;
-      box.style.top = `${initialTop + dy}px`;
-      box.style.right = "auto";
-      box.style.bottom = "auto";
-    });
-
-    document.addEventListener("mouseup", () => {
-      if (isDragging) {
-        isDragging = false;
-        header.style.cursor = "grab";
-      }
-    });
-
-    actionBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      generateVideoFlow();
-    });
-  }
-
   function isGeneratingActive() {
-    const spinners = document.querySelectorAll(NLM_CONFIG.selectors.spinners);
+    const scope = findStudioContainerPassive() || document.querySelector("section.studio-panel, .studio-panel");
+    if (!scope) return false;
+    const spinners = scope.querySelectorAll(NLM_CONFIG.selectors.spinners);
     for (const s of spinners) {
+      if (s.closest("[aria-label*='source' i], [class*='source' i], [class*='chat' i]")) continue;
       if (isVisible(s)) return true;
     }
 
-    const textEls = document.querySelectorAll("button, [role='button'], div, span, p");
+    const textEls = scope.querySelectorAll("button, [role='button'], div, span, p");
     for (const el of textEls) {
-      if (el.closest("#nlm-mini-box")) continue;
+      if (el.closest("#nlm-mini-box, textarea, input, [contenteditable='true'], [aria-label*='source' i], [class*='source' i], [class*='chat' i]")) continue;
       if (el.children.length > 4) continue;
       const text = (el.innerText || el.textContent || "").trim();
       if (/^generating\b/i.test(text) || /generating (video|audio|overview)/i.test(text) || /creating (video|audio|overview)/i.test(text) ||
@@ -2403,11 +2714,12 @@ const NLM_LANG_PACKS = {
 
 
   try {
-    const runtimeApi = (typeof browser !== "undefined" && browser.runtime) ? browser : chrome;
+    const isFx = typeof browser !== "undefined" && !!(browser.runtime && browser.runtime.onMessage);
+    const runtimeApi = isFx ? browser : chrome;
     if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
       runtimeApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (msg && msg.type === "NLM_CHECK_STATUS") {
-          const activeDialog = getActiveVideoDialog();
+          const activeDialog = getActiveVideoDialog() || getActiveDialog();
           const quota = checkQuotaExhaustion(activeDialog);
           const status = {
             success: true,
@@ -2417,8 +2729,8 @@ const NLM_LANG_PACKS = {
             quotaExhausted: quota.exhausted,
             error: quota.error || ""
           };
+          if (isFx) return Promise.resolve(status);
           try { sendResponse(status); } catch (e) {}
-          if (typeof browser !== "undefined" && browser.runtime) return Promise.resolve(status);
           return true;
         }
 
@@ -2426,7 +2738,7 @@ const NLM_LANG_PACKS = {
           const runner = async () => {
             const isAudioMode = msg.mode === "audio" || msg.mode === "audio_choice";
             const flowOpts = { allowLater: msg.allowLater !== false, waitMs: msg.waitMs, choices: Array.isArray(msg.choices) ? msg.choices : undefined, dryRun: !!msg.dryRun };
-            if (flowOpts.choices && (msg.mode === "audio" || msg.mode === "video")) msg.mode = msg.mode + "_choice";
+            if (flowOpts.choices && msg.mode === "audio") msg.mode = "audio_choice";
             let res;
             if (msg.mode === "scan_ui") {
               res = scanUiFlow();
@@ -2444,19 +2756,43 @@ const NLM_LANG_PACKS = {
               res = await renameDownloadFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { download: true, downloadFolder: msg.downloadFolder || "" });
             } else if (msg.mode === "rename_only") {
               res = await renameDownloadFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { download: false });
-            } else if (msg.mode === "auto_ai") {
-              // v7.10.0: poora AI Auto pass (wait + rename/download). Ghanton chal sakta hai — dashboard
-              // status poll karta hai, aur reload hone par bhi progress chrome.storage.local mein safe hai.
-              res = await autoAiFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { batchStart: msg.batchStart, batchEnd: msg.batchEnd, sentNumbers: msg.sentNumbers, download: msg.download !== false, downloadFolder: msg.downloadFolder || "" });
-            } else if (msg.mode === "auto_ai_existing") {
-              // v7.10.1: sirf pehle se bane hue items — na bhejna, na wait; seedha rename/download pass.
-              res = await autoAiExistingFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { download: msg.download !== false, downloadFolder: msg.downloadFolder || "" });
+            } else if (msg.mode === "auto_ai" || msg.mode === "auto_ai_existing") {
+              if (isOperationActive()) {
+                return { success: false, ok: false, busy: true, error: "AI Auto ya koi aur command pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
+              }
+              const promptsArg = Array.isArray(msg.prompts) ? msg.prompts : [];
+              const bgPromise = msg.mode === "auto_ai"
+                ? autoAiFlow(promptsArg, { batchStart: msg.batchStart, batchEnd: msg.batchEnd, sentNumbers: msg.sentNumbers, download: msg.download !== false, downloadFolder: msg.downloadFolder || "" })
+                : autoAiExistingFlow(promptsArg, { download: msg.download !== false, downloadFolder: msg.downloadFolder || "" });
+              bgPromise.catch(async (err) => {
+                autoAiRunning = false;
+                try {
+                  const prev = (await loadAutoAiState()) || {};
+                  await saveAutoAiState(Object.assign(prev, { status: "error", error: err?.message || String(err), updatedAt: Date.now() }));
+                } catch (e) {}
+              });
+              return {
+                ok: true,
+                success: true,
+                started: true,
+                running: true,
+                action: msg.mode,
+                confirmed: true,
+                message: msg.mode === "auto_ai"
+                  ? "AI Auto shuru ho gaya — progress auto_ai_status se track ho raha hai."
+                  : "Bane hue items wala pass shuru ho gaya — progress auto_ai_status se track ho raha hai."
+              };
             } else if (msg.mode === "auto_ai_status") {
               const st = await loadAutoAiState();
-              res = { success: true, action: "auto_ai_status", data: Object.assign({}, st || {}, { isGenerating: isGeneratingActive(), isBusy: isBusy, autoAiRunning: autoAiRunning }) };
+              res = {
+                success: true,
+                action: "auto_ai_status",
+                confirmed: true,
+                data: Object.assign({}, st || {}, { running: autoAiRunning, isGenerating: isGeneratingActive(), isBusy: isBusy, autoAiRunning: autoAiRunning })
+              };
             } else if (msg.mode === "auto_ai_stop") {
               autoAiStopRequested = true;
-              res = { success: true, action: "auto_ai_stop", message: "AI Auto rokne ka signal bhej diya — chal raha pass agle checkpoint par ruk jayega." };
+              res = { success: true, action: "auto_ai_stop", confirmed: true, message: "AI Auto rokne ka signal bhej diya — chal raha pass agle checkpoint par ruk jayega." };
             } else if (msg.mode === "audio") {
               res = await generateAudioFlow(msg.topic || "", flowOpts);
             } else if (!msg.mode || msg.mode === "video") {
@@ -2469,8 +2805,9 @@ const NLM_LANG_PACKS = {
               success: !!res?.success,
               quotaExhausted: !!res?.quotaExhausted,
               action: res?.action || "now",
-              confirmed: res?.confirmed !== false,
+              confirmed: !!res?.confirmed,
               busy: !!res?.busy,
+              stopped: !!res?.stopped,
               pointNumber: msg.pointNumber,
               data: res?.data,
               error: res?.error || "",
@@ -2481,11 +2818,10 @@ const NLM_LANG_PACKS = {
           };
 
           const p = runner().catch((err) => ({ success: false, quotaExhausted: false, error: err.message }));
+          if (isFx) return p;
           p.then((res) => {
             try { sendResponse(res); } catch (e) {}
           });
-
-          if (typeof browser !== "undefined" && browser.runtime) return p;
           return true;
         }
       });

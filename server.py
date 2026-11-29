@@ -1,14 +1,99 @@
+import errno
 import http.server
-import socketserver
-import webbrowser
-import os
-import sys
 import json
+import os
+import re
 import shutil
 import subprocess
+import sys
+import time
+import webbrowser
 
 PORT = 8000
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+MAX_POST_BYTES = 1_048_576  # 1 MiB
+_ALLOWED_ORIGIN_RE = re.compile(
+    r"^(?:http://(?:localhost|127\.0\.0\.1)(?::\d+)?|(?:chrome|moz)-extension://[^/\s]+)$"
+)
+
+
+def _get_allowed_download_dirs():
+    """Return normalized absolute paths for the user's Downloads directories."""
+    dirs = [os.path.abspath(os.path.join(os.path.expanduser("~"), "Downloads"))]
+    if os.name == "nt":
+        try:
+            import winreg
+
+            subkeys = (
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+            )
+            guid = "{374DE290-123F-4565-9164-39C4925E467B}"
+            for subkey in subkeys:
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                        val, _ = winreg.QueryValueEx(key, guid)
+                        if isinstance(val, str) and val.strip():
+                            expanded = os.path.abspath(os.path.expandvars(val.strip()))
+                            if expanded not in dirs:
+                                dirs.append(expanded)
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+    return dirs
+
+
+def _is_within_dir(path, parent_dir):
+    """Return True if path is located inside parent_dir."""
+    norm_path = os.path.normcase(os.path.realpath(path))
+    norm_parent = os.path.normcase(os.path.realpath(parent_dir))
+    try:
+        return os.path.commonpath([norm_parent, norm_path]) == norm_parent and norm_path != norm_parent
+    except ValueError:
+        return False
+
+
+def _unique_dest_path(dest_dir, filename):
+    """Return a non-colliding destination path inside dest_dir."""
+    candidate = os.path.join(dest_dir, filename)
+    if not os.path.exists(candidate):
+        return candidate
+    base, ext = os.path.splitext(filename)
+    counter = 1
+    while True:
+        candidate = os.path.join(dest_dir, f"{base} ({counter}){ext}")
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
+
+
+def _move_with_retry(src, dest_path, attempts=5):
+    """Move src to dest_path, retrying briefly on transient Windows file locks (WinError 32)."""
+    for attempt in range(attempts):
+        try:
+            shutil.move(src, dest_path)
+            return
+        except PermissionError as exc:
+            winerr = getattr(exc, "winerror", None)
+            is_lock = winerr == 32 or exc.errno in (errno.EACCES, errno.EBUSY)
+            if not is_lock or attempt == attempts - 1:
+                raise
+            time.sleep(0.25 * (attempt + 1))
+
+
+class LocalThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows, SO_REUSEADDR allows a second server to bind the same active port.
+    # Disable it so port failover (8000 -> 8001..8009) works reliably.
+    allow_reuse_address = os.name != "nt"
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -16,17 +101,28 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and _ALLOWED_ORIGIN_RE.match(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         super().end_headers()
+
+    def _send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_OPTIONS(self):
         self.send_response(204)
         self.end_headers()
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/api/pick-folder":
+        if self.path.split("?", 1)[0] == "/api/pick-folder":
             try:
                 tk_code = (
                     "import tkinter as tk; from tkinter import filedialog; "
@@ -34,64 +130,77 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     "p = filedialog.askdirectory(title='NotebookLM Download Folder Chuno', parent=r); "
                     "r.destroy(); print(p or '')"
                 )
-                proc = subprocess.run([sys.executable, "-c", tk_code], capture_output=True, text=True, timeout=120)
-                folder = (proc.stdout or "").strip()
-                body = json.dumps({"ok": True, "path": os.path.normpath(folder) if folder else ""}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                run_kwargs = {
+                    "capture_output": True,
+                    "text": True,
+                    "timeout": 120,
+                }
+                if os.name == "nt":
+                    run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run([sys.executable, "-c", tk_code], **run_kwargs)
+                if proc.returncode != 0:
+                    err = (proc.stderr or "").strip() or f"Folder picker failed (exit {proc.returncode})"
+                    self._send_json(500, {"ok": False, "error": err})
+                    return
+                folder = (proc.stdout or "").rstrip("\r\n")
+                self._send_json(200, {"ok": True, "path": os.path.normpath(folder) if folder else ""})
             except Exception as e:
-                body = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(500, {"ok": False, "error": str(e)})
             return
         super().do_GET()
 
     def do_POST(self):
-        if self.path != "/api/move-download":
+        if self.path.split("?", 1)[0] != "/api/move-download":
             self.send_error(404)
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
-            src = os.path.abspath(str(data.get("src", "")))
-            dest_dir = os.path.abspath(str(data.get("destDir", "")))
-            downloads_dir = os.path.abspath(os.path.join(os.path.expanduser("~"), "Downloads"))
-            if not src or not dest_dir or not os.path.isfile(src):
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length") from exc
+            if length <= 0 or length > MAX_POST_BYTES:
+                raise ValueError(f"Content-Length must be between 1 and {MAX_POST_BYTES} bytes")
+
+            raw_body = self.rfile.read(length)
+            data = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Request body must be a JSON object")
+
+            raw_src = data.get("src")
+            raw_dest = data.get("destDir")
+            if not isinstance(raw_src, str) or not raw_src.strip():
+                raise ValueError("Source path is required")
+            if not isinstance(raw_dest, str) or not raw_dest.strip():
+                raise ValueError("Destination directory is required")
+
+            src = os.path.abspath(raw_src.strip())
+            dest_dir = os.path.abspath(raw_dest.strip())
+            if not os.path.isfile(src):
                 raise ValueError("Source file not found")
-            if not src.lower().startswith(downloads_dir.lower() + os.sep):
+
+            allowed_dirs = _get_allowed_download_dirs()
+            if not any(_is_within_dir(src, d) for d in allowed_dirs):
                 raise ValueError("Source must be inside Downloads")
+
             os.makedirs(dest_dir, exist_ok=True)
-            dest_path = os.path.join(dest_dir, os.path.basename(src))
-            shutil.move(src, dest_path)
-            body = json.dumps({"ok": True, "dest": dest_path}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            dest_path = _unique_dest_path(dest_dir, os.path.basename(src))
+            _move_with_retry(src, dest_path)
+            self._send_json(200, {"ok": True, "dest": dest_path})
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            self._send_json(400, {"ok": False, "error": str(e)})
         except Exception as e:
-            body = json.dumps({"ok": False, "error": str(e)}).encode("utf-8")
-            self.send_response(400)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json(500, {"ok": False, "error": str(e)})
+
 
 if __name__ == "__main__":
-    socketserver.TCPServer.allow_reuse_address = True
     httpd = None
     port = PORT
     # v4.5.0: bind to this PC only (127.0.0.1, not the whole network) and try the next
     # ports if 8000 is busy. The extension bridge works on any localhost port.
     for p in range(PORT, PORT + 10):
         try:
-            httpd = socketserver.TCPServer(("127.0.0.1", p), Handler)
+            httpd = LocalThreadingHTTPServer(("127.0.0.1", p), Handler)
             port = p
             break
         except OSError:
@@ -101,11 +210,11 @@ if __name__ == "__main__":
         raise SystemExit(1)
     with httpd:
         url = f"http://localhost:{port}"
-        print(f"====================================================")
+        print("====================================================")
         print(f" NotebookLM Studio Dashboard running at: {url}")
-        print(f" NOTE: use the SAME address every time - your prompts are saved per address")
-        print(f"       (they are also backed up inside the extension).")
-        print(f"====================================================")
+        print(" NOTE: use the SAME address every time - your prompts are saved per address")
+        print("       (they are also backed up inside the extension).")
+        print("====================================================")
         try:
             webbrowser.open(url)
         except Exception:
@@ -114,4 +223,3 @@ if __name__ == "__main__":
             httpd.serve_forever()
         except KeyboardInterrupt:
             print("\nShutting down server...")
-            httpd.server_close()

@@ -17,9 +17,7 @@ async function sendRuntimeMessage(msg) {
       const res = await browser.runtime.sendMessage(msg);
       return res || { success: true };
     } catch (e) {
-      if (e && e.message) {
-        return { success: false, error: e.message };
-      }
+      return { success: false, error: (e && e.message) ? e.message : String(e || "Extension runtime error") };
     }
   }
 
@@ -77,14 +75,19 @@ async function handleIncomingCommand(payload) {
 
   if (requestKey) {
     handledRequests.set(requestKey, request);
-    setTimeout(() => {
-      handledRequests.delete(requestKey);
-      publishedRequests.delete(requestKey);
-    }, REQUEST_DEDUPE_MS);
   }
 
-  const response = await request;
-  publishResponse(payload, response);
+  try {
+    const response = await request;
+    publishResponse(payload, response);
+  } finally {
+    if (requestKey) {
+      setTimeout(() => {
+        handledRequests.delete(requestKey);
+        publishedRequests.delete(requestKey);
+      }, REQUEST_DEDUPE_MS);
+    }
+  }
 }
 
 function publishResponse(payload, response) {
@@ -124,6 +127,7 @@ document.addEventListener("NLM_BRIDGE_REQUEST", (event) => {
 
 // Listener 2: window.postMessage
 window.addEventListener("message", (event) => {
+  if (event.source !== window) return;
   try {
     let data = event.data;
     if (typeof data === "string") {

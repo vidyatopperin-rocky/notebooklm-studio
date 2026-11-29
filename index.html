@@ -102,9 +102,17 @@
         </div>
 
         <!-- Auto-Batch Controller Panel -->
-                <div id="global-picker" class="studio-picker global-picker"></div>
+        <div id="global-picker" class="studio-picker global-picker"></div>
         <div id="batch-strip" class="batch-strip" style="display:none"></div>
-        <details class="fold-batch"><summary>Auto-Batch: sab prompts ek-ek karke bhejo</summary>
+        <!-- v4.5.0: resume state (always visible when active, even if Auto-Batch is folded) -->
+        <div id="resume-banner" class="resume-banner" style="display:none;">
+          <span id="resume-text" class="resume-text"></span>
+          <span class="resume-btns">
+            <button id="btn-resume-now" class="btn-resume-now">▶ Resume now</button>
+            <button id="btn-clear-resume" class="btn-clear-resume">✖ Clear resume point</button>
+          </span>
+        </div>
+        <details class="fold-batch" id="fold-batch-details"><summary>Auto-Batch: sab prompts ek-ek karke bhejo</summary>
 <div class="batch-control-panel">
           <div class="batch-header">
             <div class="batch-title-wrapper">
@@ -141,15 +149,6 @@
 
           <div class="batch-options-bar">
             <span class="batch-option-hint">⚡ Har prompt/output ke beech 30 second ka safe process gap rahega (Zero lag & rate-limit safety) • Daily limit aate hi batch ruk jayega aur resume point save ho jayega</span>
-          </div>
-
-          <!-- v4.5.0: resume state (saved in the extension's chrome.storage.local) -->
-          <div id="resume-banner" class="resume-banner" style="display:none;">
-            <span id="resume-text" class="resume-text"></span>
-            <span class="resume-btns">
-              <button id="btn-resume-now" class="btn-resume-now">▶ Resume now</button>
-              <button id="btn-clear-resume" class="btn-clear-resume">✖ Clear resume point</button>
-            </span>
           </div>
 
           <div class="batch-settings-bar">
