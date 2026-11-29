@@ -1721,6 +1721,17 @@ const NLM_LANG_PACKS = {
     await closeActiveDialogIfOpen();
     return { ok: true };
   }
+  function formatShortArtifactTitle(match, itemType) {
+    if (!match) return "";
+    const t = String(itemType || "").toLowerCase();
+    const isAudio = t === "audio" || (t !== "video" && ((Array.isArray(match.types) && match.types.includes("audio") && !match.types.includes("video")) || /\bepisode\b|\baudio\b/i.test(String(match.title || ""))));
+    const num = (match.number !== undefined && match.number !== null && String(match.number).trim() !== "")
+      ? String(match.number).trim()
+      : ((String(match.title || "").match(/\d+/) || [])[0] || "");
+    if (num) return isAudio ? `Episode-${num}` : `Shorts-${num}`;
+    return String(match.title || "").trim();
+  }
+
   // v7.10.0: core bina isBusy guard ke — manual renameDownloadFlow (guard ke saath) aur AI Auto pass
   // (jo khud item-by-item chalata hai) dono isi ko use karte hain. opts.preReadPrompt mile to prompt
   // dobara padhne ke liye dialog nahi kholte; opts.moreBtn mile to Download usi row ke menu se lete hain.
@@ -1734,7 +1745,7 @@ const NLM_LANG_PACKS = {
       if (!match || !match.title) {
         return { success: false, error: "Is Short ka prompt dashboard ke kisi prompt se match nahi hua — pehle dashboard mein prompts load karo (wahi Chrome jisme prompts save hain), phir dobara try karo.", data: { oldTitle, promptSnippet: _normPrompt(pr.prompt).slice(0, 200) } };
       }
-      const newTitle = String(match.title).trim();
+      const newTitle = formatShortArtifactTitle(match, opts.itemType);
       let renamed = (oldTitle === newTitle);
       if (!renamed) {
         const set = setArtifactTitle(newTitle);
@@ -1804,7 +1815,7 @@ const NLM_LANG_PACKS = {
     const match = matchPromptToTitle(artifact && artifact.promptText, sentPrompts);
     if (!match) return { action: "skip", reason: "no-match", detail: "Iska prompt bheje gaye batch ke kisi prompt se match nahi hua — skip." };
     const title = String((artifact && artifact.title) || "").trim();
-    const matchedTitle = String(match.title || "").trim();
+    const matchedTitle = formatShortArtifactTitle(match, artifact && artifact.type);
     if (matchedTitle && title === matchedTitle) {
       return { action: "skip", reason: "done", matchedNumber: match.number, matchedTitle: matchedTitle, detail: "Title pehle se sahi hai — done." };
     }
@@ -2094,8 +2105,11 @@ const NLM_LANG_PACKS = {
       }
       const key = item.type + "|" + item.title;
       if (skipTitleKeys.has(key)) continue; // pichle run mein prompt match nahi hua tha — dobara mat kholo
-      // Title pehle se kisi bheje gaye prompt ke title jaisa hai — kholo mat, done mano.
-      const titleMatch = sent.find((p) => p.title && String(p.title).trim() && String(p.title).trim() === item.title);
+      // Title pehle se kisi bheje gaye prompt ke sahi short title jaisa hai — kholo mat, done mano.
+      const titleMatch = sent.find((p) => {
+        const ft = formatShortArtifactTitle(p, item.type);
+        return ft && ft === item.title;
+      });
       if (titleMatch) {
         const doneKey = item.type + "|" + item.title;
         if (doneTitleKeys.has(doneKey)) continue; // pichle run mein gin chuke — dobara mat gino
@@ -2144,7 +2158,7 @@ const NLM_LANG_PACKS = {
           continue;
         }
         if (cls.matchedNumber !== undefined && cls.matchedNumber !== null) doneNumbers.add(cls.matchedNumber);
-        const core = await renameDownloadCore(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", preReadPrompt: pr.prompt, moreBtn: item.moreBtn || null });
+        const core = await renameDownloadCore(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", itemType: item.type, preReadPrompt: pr.prompt, moreBtn: item.moreBtn || null });
         if (core.success) {
           state.counts.renamed++;
           if (core.data && core.data.downloadLocation) state.counts.downloaded++;
