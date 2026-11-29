@@ -117,12 +117,32 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _origin_allowed(self):
+        """Only the dashboard (localhost) and this extension may call the API.
+
+        Browsers always send an Origin header for cross-origin fetches, so a
+        random website cannot POST to this local server. Requests without an
+        Origin header (curl / local tools) are still allowed — the server only
+        listens on 127.0.0.1, so only this PC can reach it.
+        NOTE: destDir is intentionally NOT restricted to Downloads — the
+        Folder Chuno feature lets the user pick any folder (e.g. H:\\Videos).
+        The Origin check above is the guard for /api/move-download.
+        """
+        origin = (self.headers.get("Origin") or "").strip()
+        return (not origin) or bool(_ALLOWED_ORIGIN_RE.match(origin))
+
     def do_OPTIONS(self):
+        if not self._origin_allowed():
+            self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+            return
         self.send_response(204)
         self.end_headers()
 
     def do_GET(self):
         if self.path.split("?", 1)[0] == "/api/pick-folder":
+            if not self._origin_allowed():
+                self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                return
             try:
                 tk_code = (
                     "import tkinter as tk; from tkinter import filedialog; "
@@ -152,6 +172,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/api/move-download":
             self.send_error(404)
+            return
+        if not self._origin_allowed():
+            self._send_json(403, {"ok": False, "error": "Origin not allowed"})
             return
         try:
             raw_len = (self.headers.get("Content-Length") or "").strip()

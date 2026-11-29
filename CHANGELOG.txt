@@ -1,3 +1,8 @@
+v7.10.2 (29 Nov 2026) - Fixes (Rocky ke rar ki checking par):
+  1. FIREFOX_EXTENSION.xpi dobara banaya — purane .xpi mein 28 Nov wala code tha (content.js 129,601 bytes), latest 148,458 bytes wala nahi tha. Ab .zip aur .xpi dono latest source se hain.
+  2. Version ek jaisa kiya — index.html pehle se app.js?v=7.10.2 maang raha tha, lekin manifest 7.10.1 par tha. Ab dono manifest 7.10.2.
+  3. server.py security fix — /api/move-download (POST) aur /api/pick-folder (GET) par Origin check lagaya: sirf localhost dashboard aur extension (chrome-/moz-extension://) hi API call kar sakte hain; koi bhi website ab Downloads ki file ko kahin move nahi karwa sakti. destDir jaan-boojh kar Downloads tak limit nahi kiya — Folder Chuno feature ke liye user koi bhi folder (jaise H:\Videos) chun sakta hai; Origin check hi guard hai.
+
 v7.10.1 (27 Nov 2026) - AI Auto: BANE HUE items ka rename + download (Rocky ka spec, 27 Nov):
   1. Naya mode (Rocky): jo Video/Audio PEHLE SE bane hue hain (Samvidhan notebook: 80 Audio +
      87 Shorts), unka bhi wahi rename + download — na kuch bhejna, na ~30 min wait. Dashboard ke
