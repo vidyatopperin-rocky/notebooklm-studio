@@ -181,6 +181,25 @@ const NLM_LANG_PACKS = {
     if (el.isConnected === false) return false;
     return isVisible(el);
   }
+  // v7.10.4 LIVE (30 Nov 2026, Samvidhan notebook — browser se dekha): 3-dot ("More") button ka
+  // naam "More" hota hai — na aria-label mein "more_vert" hai, na text mein. Uska icon sirf ek
+  // glyph/SVG hai. Isliye More ko aria-label, title attribute, ya text — teeno se pehchano.
+  function buttonLabel(el) {
+    if (!el) return "";
+    return ((el.getAttribute("aria-label") || el.getAttribute("title") || el.innerText || el.textContent || "").trim().toLowerCase());
+  }
+  function isMoreButton(el) {
+    if (!el) return false;
+    const lab = buttonLabel(el);
+    const t = (el.innerText || el.textContent || "").trim().toLowerCase();
+    return lab === "more" || lab.indexOf("more option") >= 0 || lab.indexOf("more action") >= 0 ||
+      t === "more_vert" || t === "⋯" || t === "…" || t === "more";
+  }
+  // v7.10.4 LIVE: title button ka accessible naam poora hota hai — "Episode 77 - ... 14:24 ·
+  // Deep dive · 174 sources · 2d ago". Duration se aage ka hissa meta hai, title nahi.
+  function titleFromAccessibleName(name) {
+    return String(name || "").replace(/\s+\d{1,2}:\d{2}(:\d{2})?\s*[·|][\s\S]*$/, "").trim();
+  }
 
   function selectElementCleanly(target) {
     if (!target) return false;
@@ -436,11 +455,13 @@ const NLM_LANG_PACKS = {
   }
 
   function findStudioContainerPassive() {
-    const direct = document.querySelector("section.studio-panel, .studio-panel");
+    // v7.10.4 LIVE: Studio panel ek navigation landmark hai (accessible name "Studio") — uska
+    // tag <section class="studio-panel"> ho, ye zaroori nahi. Isliye nav[aria-label*='studio'] bhi try karo.
+    const direct = document.querySelector("section.studio-panel, .studio-panel, nav[aria-label*='studio' i], [aria-label='studio' i]");
     if (direct && isVisible(direct)) return direct;
 
     const allContainers = document.querySelectorAll(
-      "aside, mat-sidenav, .studio-container, .studio-panel, [role='region'], section"
+      "aside, mat-sidenav, nav, .studio-container, .studio-panel, [role='region'], section"
     );
     let best = null;
     let bestArea = Infinity;
@@ -1830,13 +1851,38 @@ const NLM_LANG_PACKS = {
     }
     return (bestScore >= 0.65 && bestCommon >= 4) ? best : null;
   }
+  // v7.10.4 LIVE: docked audio player ka title textbox — na aria-label hai, na "Artifact title"
+  // wali pehchan; Studio ke andar ke inputs mein se wahi hai jiski value kisi list title se milti
+  // hai (ya ek hi aisa input ho). Sources search / Chat box kabhi mat lo.
+  function findPlayerTitleInput() {
+    const studio = findStudioContainerPassive();
+    if (!studio) return null;
+    const cands = [];
+    for (const inp of studio.querySelectorAll("input, textarea, [contenteditable='true']")) {
+      if (!isVisible(inp)) continue;
+      if (inp.closest(".artifact-item-button, [role='listitem'], mat-list-item, [aria-label*='source' i], [class*='source' i], [class*='chat' i]")) continue;
+      const v = String(inp.value !== undefined && inp.value !== null ? inp.value : (inp.textContent || "")).trim();
+      if (v && v.length < 150) cands.push({ el: inp, value: v });
+    }
+    if (!cands.length) return null;
+    try {
+      const titles = new Set(listStudioArtifactsSync().items.map((it) => it.title));
+      const hit = cands.find((c) => titles.has(c.value));
+      if (hit) return hit.el;
+    } catch (e) {}
+    if (cands.length === 1) return cands[0].el;
+    return null;
+  }
   function findArtifactTitleField() {
-    const studio = document.querySelector("section.studio-panel, .studio-panel") || document;
+    const studio = findStudioContainerPassive() || document;
     const sels = ["input[aria-label*='Artifact title' i]", "input.artifact-title", "input[aria-label*='artifact' i]", "textarea[aria-label*='Artifact title' i]"];
     for (const sel of sels) {
       const el = studio.querySelector(sel) || document.querySelector(sel);
       if (el && isVisible(el) && !el.closest("[aria-label*='source' i], [class*='source' i], [class*='chat' i]")) return el;
     }
+    // v7.10.4 LIVE: Audio player ka textbox bina aria-label ke hota hai — player input se lo.
+    const playerInput = findPlayerTitleInput();
+    if (playerInput) return playerInput;
     return null;
   }
   function readArtifactTitle() {
@@ -1908,7 +1954,18 @@ const NLM_LANG_PACKS = {
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       const t = (el.innerText || el.textContent || "").trim().toLowerCase();
       if (aria.includes("settings") || aria.includes("collapse") || aria.includes("expand") || aria.includes("notebook configuration")) continue;
-      if (aria === "more" || aria.includes("more option") || aria.includes("more action") || t === "more_vert" || t === "\u22ef" || t === "\u2026") return el;
+      if (isMoreButton(el)) return el;
+    }
+    return null;
+  }
+  // v7.10.4 LIVE: docked player mein seedha "Download audio" button hota hai — Audio ke liye
+  // row menu se pehle wahi try karo (khula hua item hi download hota hai).
+  function findPlayerDownloadButton() {
+    const studio = findStudioContainerPassive() || document;
+    for (const el of studio.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+      if (!isVisible(el)) continue;
+      const lab = buttonLabel(el);
+      if (lab.indexOf("download") >= 0 && lab.indexOf("audio") >= 0) return el;
     }
     return null;
   }
@@ -1931,6 +1988,32 @@ const NLM_LANG_PACKS = {
       const hit = snap.find((it) => it.title === t && (!itemType || itemType === "unknown" || it.type === itemType))
         || snap.find((it) => it.title === t);
       if (hit && hit.moreBtn && isLiveButton(hit.moreBtn)) return hit.moreBtn;
+    }
+    return null;
+  }
+  // v7.10.4 LIVE: seedha tareeka — Studio mein title wala button dhoondho, uske BAAD wala pehla
+  // "More" button hi us row ka menu hai (rows flat siblings hain, wrapper nahi). Title duplicate
+  // ho to galat row mil sakti hai — isliye snapshot mein title unique ho tab hi use karo
+  // (snapshot khali ho to best-effort: title khule item ka hi hai).
+  function findMoreButtonAfterTitle(title) {
+    const want = String(title || "").trim();
+    if (!want) return null;
+    try {
+      const snap = listStudioArtifactsSync().items;
+      if (snap.length && snap.filter((it) => it.title === want).length !== 1) return null;
+    } catch (e) {}
+    const studio = findStudioContainerPassive() || document;
+    let seenTitle = false;
+    for (const el of studio.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+      if (!isVisible(el)) continue;
+      if (!seenTitle) {
+        const titleEl = el.querySelector ? el.querySelector("[data-testid='artifact-title']") : null;
+        const elTitle = titleEl ? (titleEl.innerText || titleEl.textContent || "").trim() : "";
+        const raw = (el.getAttribute("aria-label") || el.innerText || el.textContent || "").trim();
+        if (elTitle === want || raw === want || titleFromAccessibleName(raw) === want) seenTitle = true;
+        continue;
+      }
+      if (isMoreButton(el)) return el;
     }
     return null;
   }
@@ -1962,6 +2045,10 @@ const NLM_LANG_PACKS = {
     };
     let btn = pick(listStudioArtifactsSync().items);
     if (btn) return btn;
+    for (const t of wanted) {
+      btn = findMoreButtonAfterTitle(t);
+      if (btn) return btn;
+    }
     const active = findActiveAudioRow(wanted[0]);
     if (active && active.moreBtn && isLiveButton(active.moreBtn)) return active.moreBtn;
     try {
@@ -1974,18 +2061,20 @@ const NLM_LANG_PACKS = {
     for (const el of studio.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
       if (!isLiveButton(el)) continue;
       if (el.closest("[aria-label*='source' i], [class*='source-panel' i], [class*='sources' i]")) continue;
-      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
-      const t = (el.innerText || el.textContent || "").trim().toLowerCase();
-      if (!(aria === "more" || aria.includes("more option") || aria.includes("more action") || t === "more_vert" || t === "⋯" || t === "…")) continue;
+      if (!isMoreButton(el)) continue;
       const row = el.closest(".artifact-item-button, [role='listitem'], mat-list-item, .studio-item, .artifact-card, li, [role='option']") || el.parentElement;
       const rowLines = (row ? (row.innerText || row.textContent || "") : "").split("\n").map((s) => s.trim()).filter(Boolean);
       liveRows.push({ el, rowLines });
     }
+    // v7.10.4 LIVE: flat rows mein "row" poora Studio panel hota hai — uski lines mein title
+    // poora accessible naam (duration + meta ke saath) hota hai, isliye exact match nahi,
+    // titleFromAccessibleName / startsWith se milao.
+    const lineMatches = (ln, w) => ln === w || ln.indexOf(w) === 0 || titleFromAccessibleName(ln) === w;
     const liveCounts = new Map();
-    for (const r of liveRows) for (const w of wanted) if (r.rowLines.indexOf(w) >= 0) liveCounts.set(w, (liveCounts.get(w) || 0) + 1);
+    for (const r of liveRows) for (const w of wanted) if (r.rowLines.some((ln) => lineMatches(ln, w))) liveCounts.set(w, (liveCounts.get(w) || 0) + 1);
     for (const r of liveRows) {
       for (const w of wanted) {
-        if (liveCounts.get(w) === 1 && r.rowLines.indexOf(w) >= 0) return r.el;
+        if (liveCounts.get(w) === 1 && r.rowLines.some((ln) => lineMatches(ln, w))) return r.el;
       }
     }
     return null;
@@ -1994,6 +2083,11 @@ const NLM_LANG_PACKS = {
   // menu mein hota hai, header mein nahi — 27 Nov 2026 live check). Override mile to wahi menu kholo.
   async function clickDownloadButton(moreBtnOverride, itemType, titleHints) {
     const isAudio = String(itemType || "").toLowerCase() === "audio";
+    if (isAudio) {
+      // v7.10.4 LIVE: player mein "Download audio" button seedha hota hai — pehle wahi.
+      const pdb = findPlayerDownloadButton();
+      if (pdb && !isElementDisabled(pdb)) { selectElementCleanly(pdb); return { ok: true, location: "player" }; }
+    }
     if (!isAudio) {
       const btn = findHeaderDownloadButton();
       if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
@@ -2113,6 +2207,13 @@ const NLM_LANG_PACKS = {
       const v = String(inp.value || "").trim();
       if (v && v.length < 150 && !/^(studio|audio overview|video overview|notes)$/i.test(v)) return v;
     }
+    // v7.10.4 LIVE: player container ki class mein "player" jaisa shabd bhi nahi bhi ho sakta —
+    // to value-se-title-match wala helper use karo (wahi jo title field ke liye use hota hai).
+    const playerInput = findPlayerTitleInput();
+    if (playerInput) {
+      const v = String(playerInput.value !== undefined && playerInput.value !== null ? playerInput.value : (playerInput.textContent || "")).trim();
+      if (v && v.length < 150 && !/^(studio|audio overview|video overview|notes)$/i.test(v)) return v;
+    }
     for (const el of studio.querySelectorAll("[data-testid='artifact-title'], [class*='player' i] [class*='title' i], [class*='audio' i] [class*='title' i], h2, h3")) {
       if (!isVisible(el)) continue;
       if (el.closest(".artifact-item-button, [role='listitem'], mat-list-item, [aria-label*='source' i], [class*='source' i]")) continue;
@@ -2140,7 +2241,7 @@ const NLM_LANG_PACKS = {
     let playingNow = false;
     try {
       const studio = findStudioContainerPassive();
-      if (studio) playingNow = Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && (b.getAttribute("aria-label") || "").trim().toLowerCase() === "pause");
+      if (studio) playingNow = Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && (b.getAttribute("aria-label") || "").trim().toLowerCase().indexOf("pause") >= 0);
     } catch (e) {}
     for (const it of snap) {
       const r = it.rowEl;
@@ -2154,7 +2255,7 @@ const NLM_LANG_PACKS = {
         if (!isVisible(b)) return false;
         const a = (b.getAttribute("aria-label") || "").trim().toLowerCase();
         const t = (b.innerText || b.textContent || "").trim().toLowerCase();
-        return a === "pause" || t === "pause";
+        return a.indexOf("pause") >= 0 || t === "pause";
       });
       if (hasPauseBtn) return it;
       if (playingNow && rowBtns.some((b) => {
@@ -2181,7 +2282,7 @@ const NLM_LANG_PACKS = {
       let activeRow = null;
       if (!effectiveType) {
         const studio = findStudioContainerPassive();
-        if (studio && Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && /^(pause|play)$/i.test((b.getAttribute("aria-label") || b.innerText || "").trim()))) {
+        if (studio && Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && /(pause|play)/i.test((b.getAttribute("aria-label") || b.innerText || "").trim()))) {
           effectiveType = "audio";
         }
       }
@@ -2322,41 +2423,58 @@ const NLM_LANG_PACKS = {
     const scope = studio || findStudioContainerPassive();
     const items = [];
     if (!scope) return { items: items, excludedCustomize: 0 };
-    const seenRows = new Set();
+    const seenMore = new Set();
     const occCounts = new Map();
     let excludedCustomize = 0;
+    // v7.10.4 LIVE (30 Nov 2026, Samvidhan notebook): Studio rows ka koi wrapper container NAHI
+    // hota — title button, Play aur More, teeno flat siblings hain, seedha Studio navigation ke
+    // andar. Isliye row ko wrapper se nahi, title button se pehchano: More button se pehle wala
+    // title button hi uski row hai. (Purana wrapper tareeka bhi rakha hai — kahin wrapper ho to.)
+    let lastTitleBtn = null;
     for (const btn of scope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
       if (!isVisible(btn)) continue;
       const aria = (btn.getAttribute("aria-label") || "").trim().toLowerCase();
-      const t = (btn.innerText || btn.textContent || "").trim().toLowerCase();
       if (aria.includes("settings") || aria.includes("collapse") || aria.includes("expand") || aria.includes("notebook configuration")) continue;
-      if (!(aria === "more" || _has(aria, NLM_CONFIG.words.moreOptions) || t === "more_vert" || t === "⋯" || t === "…")) continue;
-      let row = btn.closest(".artifact-item-button, [role='listitem'], mat-list-item, .studio-item, .artifact-card, [class*='studio-item' i], li, [role='option']");
-      if (!row) {
-        let p = btn.parentElement;
-        for (let d = 0; d < 5 && p; d++, p = p.parentElement) {
-          const txt = (p.innerText || "").trim();
-          if (txt.length > 0 && txt.length < 400) { row = p; break; }
+      if (isMoreButton(btn)) {
+        if (seenMore.has(btn)) continue;
+        seenMore.add(btn);
+        let title = "", type = "unknown", rowEl = null;
+        const row = btn.closest(".artifact-item-button, [role='listitem'], mat-list-item, .studio-item, .artifact-card, [class*='studio-item' i], li, [role='option']");
+        if (row) {
+          const text = (row.innerText || row.textContent || "").trim();
+          const low = text.toLowerCase();
+          const titleEl = row.querySelector("[data-testid='artifact-title']");
+          const hasDuration = /\b\d{1,2}:\d{2}(:\d{2})?\b/.test(low);
+          if ((low.includes("customize") || low.includes("customise")) && !titleEl && !hasDuration) {
+            excludedCustomize++;
+            continue; // create-tile, artifact nahi
+          }
+          title = (titleEl ? (titleEl.innerText || titleEl.textContent || "").trim() : "") || extractRowTitle(text);
+          if (title) { type = classifyArtifactType(row, title); rowEl = row; }
         }
+        if (!title && lastTitleBtn) {
+          const titleEl = lastTitleBtn.querySelector("[data-testid='artifact-title']");
+          const rawName = (lastTitleBtn.getAttribute("aria-label") || lastTitleBtn.innerText || lastTitleBtn.textContent || "").trim();
+          title = (titleEl ? (titleEl.innerText || titleEl.textContent || "").trim() : "") || titleFromAccessibleName(rawName);
+          if (title) {
+            rowEl = lastTitleBtn;
+            const metaEl = { innerText: rawName + " " + (btn.parentElement ? (btn.parentElement.innerText || "") : ""), innerHTML: (lastTitleBtn.innerHTML || "") + " " + (btn.parentElement ? (btn.parentElement.innerHTML || "") : "") };
+            type = classifyArtifactType(metaEl, title);
+          }
+        }
+        if (!title) continue;
+        const occKey = type + "|" + title;
+        const occurrence = occCounts.get(occKey) || 0;
+        occCounts.set(occKey, occurrence + 1);
+        items.push({ rowEl: rowEl || btn, title: title, type: type, occurrence: occurrence, moreBtn: btn });
+        continue;
       }
-      if (!row || seenRows.has(row)) continue;
-      seenRows.add(row);
-      const text = (row.innerText || row.textContent || "").trim();
-      if (!text) continue;
-      const low = text.toLowerCase();
-      const titleEl = row.querySelector("[data-testid='artifact-title']");
-      const hasDuration = /\b\d{1,2}:\d{2}(:\d{2})?\b/.test(low);
-      if ((low.includes("customize") || low.includes("customise")) && !titleEl && !hasDuration) {
-        excludedCustomize++;
-        continue; // create-tile, artifact nahi
+      // Title button pehchano: uske naam/text mein duration + "·" + meta ho
+      // (jaise "Episode 77 - ... 14:24 · Deep dive · 174 sources · 2d ago").
+      const raw = (btn.getAttribute("aria-label") || btn.innerText || btn.textContent || "").trim();
+      if (raw.length > 10 && /\d{1,2}:\d{2}\s*[·|]/.test(raw) && !/^(play|pause|download|share|close|more)\b/i.test(raw)) {
+        lastTitleBtn = btn;
       }
-      const title = (titleEl ? (titleEl.innerText || titleEl.textContent || "").trim() : "") || extractRowTitle(text);
-      if (!title) continue;
-      const type = classifyArtifactType(row, title);
-      const occKey = type + "|" + title;
-      const occurrence = occCounts.get(occKey) || 0;
-      occCounts.set(occKey, occurrence + 1);
-      items.push({ rowEl: row, title: title, type: type, occurrence: occurrence, moreBtn: btn });
     }
     return { items: items, excludedCustomize: excludedCustomize };
   }
@@ -2477,7 +2595,8 @@ const NLM_LANG_PACKS = {
       if (!isVisible(el)) continue;
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       const t = (el.innerText || el.textContent || "").trim();
-      if (aria === "back" || aria.indexOf("go back") === 0 || aria === "close" || t === "✕" || t === "×" || t === "←") {
+      // v7.10.4 LIVE: player band karne wala button "Close audio player" hota hai, sirf "Close" nahi.
+      if (aria === "back" || aria.indexOf("go back") === 0 || aria === "close" || aria.indexOf("close ") === 0 || t === "✕" || t === "×" || t === "←") {
         selectElementCleanly(el);
         if (await waitListBack()) return { ok: true, how: aria || t };
       }
@@ -2493,7 +2612,8 @@ const NLM_LANG_PACKS = {
       if (!isVisible(el)) continue;
       const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
       const t = (el.innerText || el.textContent || "").trim().toLowerCase();
-      if (aria === "pause" || t === "pause") {
+      // v7.10.4 LIVE: player ka button "Pause audio player" hota hai, sirf "Pause" nahi.
+      if (aria.indexOf("pause") >= 0 || t === "pause") {
         selectElementCleanly(el);
         await pause(400);
         return { ok: true };
@@ -3060,7 +3180,9 @@ const NLM_LANG_PACKS = {
       generateVideoFlow, generateAudioFlow, generateStudioFlow, applyChoices, selectedChoices, getActiveDialog, findChoice, configureChatFlow, researchFlow, scanUiFlow, chatFlow, addSourceFlow, setLanguageFlow, checkQuotaExhaustion, getFormatRadioButtons,
       isRadioSelected, getActiveVideoDialog, clickGenerateButtonInDialog, isGeneratingActive, renameDownloadFlow, matchPromptToTitle,
       isDefaultTitle, classifyAutoAiItem, listStudioArtifactsSync, waitForGenerationDone, autoAiFlow, autoAiExistingFlow, autoAiRenamePass, buildAutoAiResumeSets, loadAutoAiState, renameDownloadCore,
-      readPromptFromDetailForAudio, resolveRowMoreButton, findActiveAudioRow, readActivePlayerTitle, findRowMoreButtonByTitles, isLiveButton
+      readPromptFromDetailForAudio, resolveRowMoreButton, findActiveAudioRow, readActivePlayerTitle, findRowMoreButtonByTitles, isLiveButton,
+      buttonLabel, isMoreButton, titleFromAccessibleName, findMoreButtonAfterTitle, findPlayerTitleInput, findPlayerDownloadButton, pauseAudioPlayback, clickDownloadButton, closeArtifactDetail,
+      setArtifactTitle, readArtifactTitle, findArtifactTitleField, findStudioContainerPassive
     };
   }
 

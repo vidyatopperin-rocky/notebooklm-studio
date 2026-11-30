@@ -1,3 +1,34 @@
+v7.10.4 (30 Nov 2026) - Audio Rename + Download fix, LIVE DOM ke hisaab se (Rocky ka test: v7.10.3 load karke bhi wahi error aaya — "row ka menu nahi mila"):
+  1. ROOT CAUSE (Rocky ke Chrome mein LIVE dekha, Samvidhan notebook, sirf dekhna — kuch badla nahi):
+     Studio rows ka koi WRAPPER container hota hi NAHI — title button, Play aur More, teeno FLAT
+     siblings hain, seedha Studio navigation (accessible name "Studio") ke andar. Purana
+     listStudioArtifactsSync() row ko wrapper (.artifact-item-button / [role='listitem']) se dhoondhta
+     tha — wrapper na milne par row = null aur item snapshot se GAYAB ho jata tha, isliye row ka More
+     button kabhi mila hi nahi. Dusra: 3-dot button ka naam "More" hota hai — aria-label/text mein
+     "more_vert" kahin nahi hota. Teesra: khuli hui Audio row apna Play button KHO deti hai (166/167
+     Play), isliye Play-button par based pehchan shift ho jati thi. Chautha: player ka title textbox
+     bina aria-label ke hota hai, aur uske container ki class mein "player" jaisa shabd bhi nahi hota.
+     Paanchva: player ke Pause/Play button ke naam "Pause audio player" / "Play audio" hote hain —
+     purane exact "pause"/"play" match kabhi nahi milte the.
+  2. FIX (content.js): listStudioArtifactsSync() ab row ko title button se pehchanta hai — More button
+     se pehle wala title button (duration + "·" + meta wala naam, jaise "Episode 77 - ... 14:24 ·
+     Deep dive · ...") hi uski row hai; title [data-testid='artifact-title'] se, warna accessible
+     naam se duration/meta hatakar. isMoreButton() ab aria-label, title attribute, ya text — teeno se
+     "More" pehchanta hai. Naya findMoreButtonAfterTitle(): title wala button dhoondho, uske BAAD wala
+     pehla "More" button hi us row ka menu hai (duplicate title ho to use nahi karta). Studio container
+     ab nav[aria-label*='studio'] se bhi milta hai. findPlayerTitleInput(): player textbox value se
+     title match karke (ya ek hi candidate ho to) dhoondhta hai — findArtifactTitleField() aur
+     readActivePlayerTitle() dono ise use karte hain, isliye Audio ka rename ab player textbox mein
+     seedha type hota hai. clickDownloadButton() Audio ke liye pehle player ka "Download audio" button
+     try karta hai, phir row menu. pause/play/close ke exact match ko "Pause audio player"/"Play
+     audio"/"Close audio player" se bhi milne wala banaya gaya.
+  3. Test: test-audio-prompt-7.10.3.js mein LIVE jaisi flat structure (nav[aria-label=Studio], flat
+     rows, More="More" bina text ke, player textbox bina aria-label, "Pause audio player", "Download
+     audio") par naye tests T6-T11 add kiye — total 24/24 pass (purane T1-T5 bhi pass). Purane tests
+     (7.10.0: 31/33, 7.10.1: 27/30) mein wahi 5 fail hain jo 30 Nov ko the — Rocky's short-title
+     scheme se, is fix se nahi aaye.
+  4. FIREFOX_EXTENSION.zip + .xpi firefox/ se dobara banaye (7.10.4 content.js ke saath).
+
 v7.10.3 (30 Nov 2026) - Audio Rename + Download fix (Rocky ka test: Shorts chalte the, Audio hamesha fail hota tha):
   1. ROOT CAUSE: Audio ke detail panel mein "View prompt" button hota hi NAHI — wo sirf us Audio ki
      Studio row ke 3-dot menu mein hota hai (27 Nov live check). Purana readPromptFromDetailForAudio()
