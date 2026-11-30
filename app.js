@@ -262,7 +262,7 @@ let nlmState = {
   lastMessage: "",
   aiAuto: null,   // v7.10.0: AI Auto batch record {enabled, batchStart, batchEnd, sentNumbers, sentAt, status, counts, items, nextResumeAt, quotaError}
   aiExisting: null,   // v7.10.1: bane hue items ka record {enabled, mode:"existing", status, counts, items, startedAt}
-  settings: { allowLater: false, focusTab: true, autoResume: false, waitFinish: false },
+  settings: { allowLater: false, focusTab: true, autoResume: false, waitFinish: false, autoRenameDownload: false },
   log: [],
   updatedAt: 0
 };
@@ -1641,8 +1641,6 @@ let aiExistingRunId = 0;
 let aiExistingStopPending = false;
 
 function setupAiAutoControls() {
-  document.getElementById("btn-ai-auto-start")?.addEventListener("click", () => window.startAiAutoFlow());
-  document.getElementById("btn-ai-auto-stop")?.addEventListener("click", () => window.stopAiAutoFlow());
   document.getElementById("btn-ai-existing-start")?.addEventListener("click", () => window.startAiExistingFlow());
   const dlInp = document.getElementById("dl-folder-name");
   if (dlInp) {
@@ -1674,20 +1672,32 @@ function setupAiAutoControls() {
   });
 }
 
-function renderAiAutoPanel() {
-  const box = document.getElementById("ai-auto-status");
-  const startBtn = document.getElementById("btn-ai-auto-start");
-  const stopBtn = document.getElementById("btn-ai-auto-stop");
+function syncBatchActionButtons() {
   const a = nlmState.aiAuto;
   const ex = nlmState.aiExisting;
-  const active = !!(aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
+  const active = !!(batchRunning || aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
+  const startBtn = document.getElementById("btn-start-batch");
+  const stopBtn = document.getElementById("btn-stop-batch");
+  const exBtn = document.getElementById("btn-ai-existing-start");
   if (startBtn) startBtn.disabled = active;
+  if (exBtn) exBtn.disabled = active;
   if (stopBtn) stopBtn.disabled = !active;
+}
+
+function renderAiAutoPanel() {
+  syncBatchActionButtons();
+  const box = document.getElementById("ai-auto-status");
   if (!box) return;
+  const a = nlmState.aiAuto;
+  const ex = nlmState.aiExisting;
   if (!a) {
-    box.textContent = (aiExistingRunning || (ex && ex.status === "renaming"))
-      ? "⏳ Abhi 'Bane hue Rename + Download' chal raha hai — khatam hone par AI Auto Start chalega."
-      : "Abhi koi AI Auto run nahi hua. Start dabao to pehle batch bhejega, phir ~30 min wait karke khud rename + download karega.";
+    if (aiExistingRunning || (ex && ex.status === "renaming")) {
+      box.textContent = "⏳ Abhi 'Bane hue Rename + Download' chal raha hai — khatam hone par Auto-Batch chalega.";
+    } else if (nlmState.settings && nlmState.settings.autoRenameDownload) {
+      box.textContent = "☑️ Auto Rename + Download ON hai — Start Auto-Batch dabane par banne ke ~30 min baad khud rename + download hoga.";
+    } else {
+      box.textContent = "";
+    }
     return;
   }
   const c = a.counts || {};
@@ -1800,17 +1810,11 @@ function finalizeAiAuto(res, source) {
 // content script pichle run ki state se sirf bache hue items karega (rename ho chuke / skip ho
 // chuke dobara nahi khulenge).
 function renderAiExistingPanel() {
+  syncBatchActionButtons();
   const box = document.getElementById("ai-existing-status");
-  const startBtn = document.getElementById("btn-ai-existing-start");
-  const stopBtn = document.getElementById("btn-ai-auto-stop");
-  const a = nlmState.aiAuto;
-  const ex = nlmState.aiExisting;
-  const active = !!(aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
-  if (startBtn) startBtn.disabled = active;
-  if (stopBtn) stopBtn.disabled = !active;
   if (!box) return;
   const cur = nlmState.aiExisting;
-  if (!cur) { box.textContent = "Pehle se bane hue Video/Audio items (jaise Samvidhan notebook ke 80 Audio + 87 Shorts) — kuch bheje bina, seedha rename + download. Har item ka prompt dashboard prompts se milega; ek hi prompt ke Audio aur Video ko wahi title milega, ye normal hai."; return; }
+  if (!cur) { box.textContent = ""; return; }
   const c = cur.counts || {};
   const labels = { renaming: "🏷️ Bane hue items check kar raha hai…", done: "✅ Poora ho gaya", stopped: "⏹ Roka gaya", quota: "🛑 Limit khatam — pass ruka", "no-prompts": "⚠️ Dashboard mein koi prompt nahi", unknown: "❓ Status nahi mila" };
   box.textContent = (labels[cur.status] || cur.status || "") + " · prompts: " + (c.sent || 0) + " · check: " + (c.checked || 0) + " · rename: " + (c.renamed || 0) + " · download: " + (c.downloaded || 0) + " · pehle se done: " + (c.done || 0) + " · skip: " + (c.skipped || 0) + " · fail: " + (c.failed || 0);
@@ -2156,34 +2160,40 @@ async function resumeAiAutoAfterReload() {
   }
 }
 function setupAutoBatchControls() {
-  document.getElementById("btn-start-batch")?.addEventListener("click", () => startAutoBatch());
-  document.getElementById("btn-stop-batch")?.addEventListener("click", stopAutoBatch);
+  document.getElementById("btn-start-batch")?.addEventListener("click", () => {
+    if (nlmState.settings && nlmState.settings.autoRenameDownload) startAiAutoFlow();
+    else startAutoBatch();
+  });
+  document.getElementById("btn-stop-batch")?.addEventListener("click", () => {
+    const a = nlmState.aiAuto;
+    const ex = nlmState.aiExisting;
+    if (aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming")) {
+      window.stopAiAutoFlow();
+    } else if (batchRunning) {
+      stopAutoBatch();
+    }
+  });
   document.getElementById("preset-select")?.addEventListener("change", (e) => { if (e.target.value) applyOutputPreset(e.target.value); e.target.value = ""; });
   document.getElementById("btn-download-log")?.addEventListener("click", downloadRunLog);
 }
 
 function updateBatchUI(isRunning, label = "") {
-  const startBtn = document.getElementById("btn-start-batch");
-  const stopBtn = document.getElementById("btn-stop-batch");
   const badge = document.getElementById("batch-status-badge");
   const badgeLabel = document.getElementById("batch-status-label");
   const startText = document.getElementById("btn-batch-start-text");
 
   if (isRunning) {
-    if (startBtn) startBtn.disabled = true;
-    if (stopBtn) stopBtn.disabled = false;
     if (badge) badge.className = "batch-status-badge running";
     if (badgeLabel) badgeLabel.textContent = label || "Running...";
     if (startText) startText.textContent = "Auto-Batch in Progress...";
     const fold = document.getElementById("fold-batch-details");
     if (fold && !fold.open) fold.open = true;
   } else {
-    if (startBtn) startBtn.disabled = false;
-    if (stopBtn) stopBtn.disabled = true;
     if (badge) badge.className = "batch-status-badge idle";
     if (badgeLabel) badgeLabel.textContent = "Ready";
     updateBatchStartLabel();
   }
+  syncBatchActionButtons();
 }
 
 const COMMAND_TIMEOUT_MS = 120000;
@@ -2651,9 +2661,9 @@ function onAutoResumeWake() {
   if (!nlmState.settings.autoResume || batchRunning || aiAutoRunning || aiExistingRunning) return;
   if (nlmState.status !== "limit" && nlmState.status !== "error") return;
   addLog("⏰ Auto-resume: limit reset time aa gaya - batch dobara shuru.", "ready");
-  // v7.10.0: AI Auto on hai to agla batch bhi AI flow se chalega (bhejo + wait + rename/download),
+  // v7.10.0: autoRenameDownload ON hai (ya AI Auto active tha) to agla batch bhi AI flow se chalega,
   // nahi to purana Auto-Batch hi chalega.
-  if (nlmState.aiAuto && nlmState.aiAuto.enabled) { startAiAutoFlow({ auto: true }); return; }
+  if ((nlmState.settings && nlmState.settings.autoRenameDownload) || (nlmState.aiAuto && nlmState.aiAuto.enabled)) { startAiAutoFlow({ auto: true }); return; }
   startAutoBatch({ auto: true });
 }
 
@@ -2767,12 +2777,14 @@ async function initResumeState() {
     ["opt-allow-later", "allowLater"],
     ["opt-focus-tab", "focusTab"],
     ["opt-auto-resume", "autoResume"],
-    ["opt-wait-finish", "waitFinish"]
+    ["opt-wait-finish", "waitFinish"],
+    ["opt-auto-rename-download", "autoRenameDownload"]
   ];
   bindings.forEach(([id, key]) => {
     document.getElementById(id)?.addEventListener("change", (e) => {
       const settings = Object.assign({}, nlmState.settings, { [key]: e.target.checked });
       persistState({ settings });
+      if (key === "autoRenameDownload") renderAiAutoPanel();
       if (key === "autoResume") {
         if (e.target.checked && nlmState.status === "limit") {
           scheduleAutoResume(nlmState.resumeAtMs && nlmState.resumeAtMs > Date.now() ? nlmState.resumeAtMs : Date.now() + 60 * 1000);
@@ -2783,7 +2795,10 @@ async function initResumeState() {
       }
     });
   });
-  document.getElementById("btn-resume-now")?.addEventListener("click", () => startAutoBatch());
+  document.getElementById("btn-resume-now")?.addEventListener("click", () => {
+    if ((nlmState.settings && nlmState.settings.autoRenameDownload) || (nlmState.aiAuto && nlmState.aiAuto.enabled)) startAiAutoFlow();
+    else startAutoBatch();
+  });
   document.getElementById("btn-clear-resume")?.addEventListener("click", clearResumePoint);
   document.getElementById("btn-clear-log")?.addEventListener("click", () => {
     nlmState.log = [];
@@ -2843,6 +2858,7 @@ async function initResumeState() {
   setChk("opt-focus-tab", set.focusTab !== false);
   setChk("opt-auto-resume", set.autoResume);
   setChk("opt-wait-finish", set.waitFinish);
+  setChk("opt-auto-rename-download", set.autoRenameDownload);
 
   renderLog();
   renderResumeBanner();

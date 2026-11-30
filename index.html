@@ -112,7 +112,7 @@
             <button id="btn-clear-resume" class="btn-clear-resume">✖ Clear resume point</button>
           </span>
         </div>
-        <details class="fold-batch" id="fold-batch-details"><summary>Auto-Batch: sab prompts ek-ek karke bhejo</summary>
+        <details class="fold-batch" id="fold-batch-details" open><summary>Auto-Batch: sab prompts ek-ek karke bhejo</summary>
 <div class="batch-control-panel">
           <div class="batch-header">
             <div class="batch-title-wrapper">
@@ -145,6 +145,9 @@
               <span class="btn-batch-icon">⏹</span>
               <span>Stop Batch</span>
             </button>
+            <button id="btn-ai-existing-start" class="btn-secondary" title="Pehle se bane hue Video/Audio ko prompt match karke rename + download karein">
+              <span>📦 Bane hue Rename + Download</span>
+            </button>
           </div>
 
           <div class="batch-options-bar">
@@ -152,11 +155,21 @@
           </div>
 
           <div class="batch-settings-bar">
+            <label class="opt-label"><input type="checkbox" id="opt-auto-rename-download" /> ☑️ Banne ke baad khud Rename + Download karo (~30 min wait)</label>
             <label class="opt-label"><input type="checkbox" id="opt-focus-tab" checked /> NotebookLM tab ko aage laao jab tak prompt jaa raha ho (recommended - background tab slow hota hai)</label>
             <label class="opt-label"><input type="checkbox" id="opt-allow-later" /> Limit par 'Generate later' se queue karo (nahi to seedha ruk jao)</label>
             <label class="opt-label"><input type="checkbox" id="opt-wait-finish" /> Agla prompt bhejne se pehle current generation khatam hone ka wait karo (max 10 min)</label>
             <label class="opt-label"><input type="checkbox" id="opt-auto-resume" /> Limit reset hone par apne aap resume karo (dashboard tab khula rakhna)</label>
           </div>
+
+          <div class="dl-folder-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 4px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);font-size:13px;">
+            <label for="dl-folder-name">📁 <b>Download Folder:</b></label>
+            <input type="text" id="dl-folder-name" class="text-input" style="flex:1;min-width:190px;max-width:340px;" placeholder="e.g. Physics_Ch1 ya H:\Videos\Physics" />
+            <button type="button" id="btn-pick-dl-folder" class="btn-secondary" style="padding:6px 12px;font-size:12.5px;">📂 Folder Chuno</button>
+            <span id="dl-folder-preview" style="font-size:12px;color:#94a3b8;"></span>
+          </div>
+          <div class="batch-options-bar"><span id="ai-existing-status" class="batch-option-hint"></span></div>
+          <div class="batch-options-bar"><span id="ai-auto-status" class="batch-option-hint"></span></div>
 
           <div class="log-panel">
             <div class="log-head">
@@ -168,31 +181,6 @@
           </div>
         </div>
 </details>
-        <!-- v7.10.0: AI Auto (khud rename + download) -->
-        <div class="batch-control-panel" style="margin-top:12px;">
-          <div class="batch-header">
-            <div class="batch-title-wrapper">
-              <span class="batch-icon">🤖</span>
-              <div>
-                <h3 class="batch-title">AI Auto (Rename + Download)</h3>
-                <p class="batch-desc">Prompts bhejne ke ~30 min baad (ya pehle se bane outputs ko) prompt match karke sahi naam se download karta hai.</p>
-              </div>
-            </div>
-          </div>
-          <div class="batch-actions-bar">
-            <button id="btn-ai-auto-start" class="btn-batch-start"><span class="btn-batch-icon">🤖▶</span><span>AI Auto Start</span></button>
-            <button id="btn-ai-existing-start" class="btn-batch-start"><span class="btn-batch-icon">📼🏷️</span><span>Bane hue Rename + Download</span></button>
-            <button id="btn-ai-auto-stop" class="btn-batch-stop" disabled><span class="btn-batch-icon">⏹</span><span>Stop</span></button>
-          </div>
-          <div class="dl-folder-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 4px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);font-size:13px;">
-            <label for="dl-folder-name">📁 <b>Download Folder:</b></label>
-            <input type="text" id="dl-folder-name" class="text-input" style="flex:1;min-width:190px;max-width:340px;" placeholder="e.g. Physics_Ch1 ya H:\Videos\Physics" />
-            <button type="button" id="btn-pick-dl-folder" class="btn-secondary" style="padding:6px 12px;font-size:12.5px;">📂 Folder Chuno</button>
-            <span id="dl-folder-preview" style="font-size:12px;color:#94a3b8;"></span>
-          </div>
-          <div class="batch-options-bar"><span id="ai-existing-status" class="batch-option-hint"></span></div>
-          <div class="batch-options-bar"><span id="ai-auto-status" class="batch-option-hint">Ready.</span></div>
-        </div>
 
         <!-- v7.9.0: Single Short manual Rename + Download (collapsed by default) -->
         <details class="fold-batch"><summary>🏷️ Ek khula hua Short: Manual Rename + Download</summary>
