@@ -354,6 +354,21 @@ window.toggleCardDownloaded = function (num) {
   markCardDownloaded(num, !downloadedPoints.has(num));
 };
 
+function clearDownloadFlagInAiItems(num) {
+  let stateChanged = false;
+  [nlmState.aiAuto, nlmState.aiExisting].forEach((rec) => {
+    if (!rec || !Array.isArray(rec.items)) return;
+    rec.items.forEach((it) => {
+      if (it && Number(it.number) === num && (it.download || it.downloadLocation)) {
+        it.download = false;
+        delete it.downloadLocation;
+        stateChanged = true;
+      }
+    });
+  });
+  return stateChanged;
+}
+
 function markCardDownloaded(num, isDownloaded) {
   if (num === null || num === undefined || isNaN(Number(num))) return;
   const n = Number(num);
@@ -369,6 +384,12 @@ function markCardDownloaded(num, isDownloaded) {
     if (lbl) lbl.textContent = isDownloaded ? "⬇ Downloaded" : "Downloaded";
   }
   saveDownloadedState();
+  const patch = { downloadedPoints: Array.from(downloadedPoints) };
+  if (!isDownloaded && clearDownloadFlagInAiItems(n)) {
+    patch.aiAuto = nlmState.aiAuto;
+    patch.aiExisting = nlmState.aiExisting;
+  }
+  persistState(patch);
   updateProgressDisplay();
   applyFilterAndSearch();
 }
@@ -907,6 +928,12 @@ function setupFilterAndSearch() {
       saveShortsData();
       saveCompletedState();
       saveDownloadedState();
+      const patch = { downloadedPoints: [] };
+      if (!aiAutoRunning) patch.aiAuto = null;
+      if (!aiExistingRunning) patch.aiExisting = null;
+      persistState(patch);
+      renderAiAutoPanel();
+      renderAiExistingPanel();
       renderAllShortsCards();
     }
   });
@@ -2837,6 +2864,11 @@ async function initResumeState() {
       settings: Object.assign({}, nlmState.settings, best.settings || {})
     });
     nlmState.log = (remote && Array.isArray(remote.log)) ? remote.log.slice(-200) : [];
+    if (Array.isArray(best.downloadedPoints) && localStorage.getItem("vt_downloaded_points") === null) {
+      downloadedPoints = new Set(best.downloadedPoints);
+      saveDownloadedState();
+      renderAllShortsCards();
+    }
   }
   if (nlmState.inFlightPoint !== null && nlmState.inFlightPoint !== undefined) {
     persistState({ status: "unknown", resumeFromPoint: nlmState.inFlightPoint });
