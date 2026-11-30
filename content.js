@@ -1996,7 +1996,7 @@ const NLM_LANG_PACKS = {
     await pause(1200);
     await closeActiveDialogIfOpen();
     await pause(300);
-    if (findArtifactTitleField() && readArtifactTitle() !== newTitle) {
+    if (findArtifactTitleField() && readArtifactTitle() !== newTitle && !findRowMoreButtonByTitles([newTitle])) {
       return { ok: false, error: "3-dot Rename ke baad bhi title save nahi hua." };
     }
     return { ok: true };
@@ -2039,13 +2039,29 @@ const NLM_LANG_PACKS = {
     opts = opts || {};
     {
       const oldTitle = readArtifactTitle();
-      const pr = opts.preReadPrompt ? { ok: true, prompt: opts.preReadPrompt } : await readPromptFromDetail();
+      let effectiveType = opts.itemType || "";
+      if (!effectiveType && oldTitle) {
+        const hit = listStudioArtifactsSync().items.find((it) => it.title === oldTitle);
+        if (hit && hit.type && hit.type !== "unknown") effectiveType = hit.type;
+      }
+      if (!effectiveType) {
+        const studio = findStudioContainerPassive();
+        if (studio && Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && /^(pause|play)$/i.test((b.getAttribute("aria-label") || b.innerText || "").trim()))) {
+          effectiveType = "audio";
+        }
+      }
+      const initialMore = (opts.moreBtn && isVisible(opts.moreBtn))
+        ? opts.moreBtn
+        : (findRowMoreButtonByTitles([oldTitle], effectiveType) || findDetailMoreButton());
+      const pr = opts.preReadPrompt
+        ? { ok: true, prompt: opts.preReadPrompt }
+        : await readPromptFromDetailForAudio({ moreBtn: initialMore, title: oldTitle, type: effectiveType });
       if (!pr.ok) return { success: false, error: pr.error, data: { oldTitle } };
       const match = matchPromptToTitle(pr.prompt, prompts);
       if (!match || !match.title) {
         return { success: false, error: "Is Short ka prompt dashboard ke kisi prompt se match nahi hua — pehle dashboard mein prompts load karo (wahi Chrome jisme prompts save hain), phir dobara try karo.", data: { oldTitle, promptSnippet: _normPrompt(pr.prompt).slice(0, 200) } };
       }
-      const newTitle = formatShortArtifactTitle(match, opts.itemType);
+      const newTitle = formatShortArtifactTitle(match, effectiveType);
       let renamed = (oldTitle === newTitle);
       if (!renamed) {
         const set = setArtifactTitle(newTitle);
@@ -2056,7 +2072,7 @@ const NLM_LANG_PACKS = {
         if (!renamed) {
           const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn))
             ? opts.moreBtn
-            : (findRowMoreButtonByTitles([oldTitle, newTitle], opts.itemType) || findDetailMoreButton());
+            : (findRowMoreButtonByTitles([oldTitle, newTitle], effectiveType) || findDetailMoreButton());
           if (fallbackMore) {
             const viaMenu = await renameViaMoreMenu(fallbackMore, newTitle);
             if (viaMenu.ok) renamed = true;
@@ -2070,7 +2086,7 @@ const NLM_LANG_PACKS = {
       if (opts.download !== false) {
         await sendPrepareDownloadMessage(opts.downloadFolder || "", newTitle);
         await pause(200);
-        dl = await clickDownloadButton(opts.moreBtn || null, opts.itemType, [newTitle, oldTitle]);
+        dl = await clickDownloadButton(opts.moreBtn || initialMore || null, effectiveType, [newTitle, oldTitle]);
         if (!dl || !dl.ok) return { success: false, error: (dl && dl.error) || "Download button click nahi ho saka.", data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
         await pause(2000);
       }

@@ -1626,24 +1626,44 @@ function updateDownloadFolderPreview() {
 // v7.9.0: Rename + Download — khula hua Short: View prompt padho, dashboard prompts se match karo,
 // Artifact title mein matched title likho, phir Download dabao (header, nahi to 3-dot menu).
 let renameDownloadRunning = false;
+function setManualRenameStatus(msg, cls = "ready") {
+  const el = document.getElementById("manual-rename-status");
+  if (el) el.textContent = msg;
+  updateGlobalStatus(msg, cls);
+}
 window.renameDownloadCurrentShort = async function (download) {
-  if (renameDownloadRunning) { updateGlobalStatus("⏳ Rename + Download abhi chal raha hai...", "ready"); return; }
-  if (!allShorts || !allShorts.length) { updateGlobalStatus("⚠️ Dashboard mein koi prompt nahi hai — pehle prompts paste/load karo.", "error"); return; }
-  if (!confirm("Khula hua Short rename + download karna hai?\n\nNotebookLM mein Short ka detail panel khula hona chahiye, aur extension usi Chrome mein loaded hona chahiye jisme ye prompts save hain.\n\nOK dabao to shuru karein.")) return;
+  if (renameDownloadRunning) { setManualRenameStatus("⏳ Rename + Download abhi chal raha hai...", "ready"); return; }
+  if (batchRunning || aiAutoRunning || aiExistingRunning || commandInFlight) {
+    setManualRenameStatus("⏳ Pehle se ek batch / command chal raha hai — uske khatam hone ke baad try karein.", "error");
+    return;
+  }
+  if (!allShorts || !allShorts.length) { setManualRenameStatus("⚠️ Dashboard mein koi prompt nahi hai — pehle prompts paste/load karo.", "error"); return; }
+  const prompts = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt).slice(0, 3000) }));
+  if (!prompts.length) { setManualRenameStatus("⚠️ Kisi bhi card mein prompt text nahi hai.", "error"); return; }
+  const modeLabel = download === false ? "Sirf Rename" : "Rename + Download";
+  if (!confirm(`Khula hua Short ${modeLabel} karna hai?\n\nNotebookLM mein Short/Audio ka detail panel khula hona chahiye, aur extension usi browser mein active hona chahiye.\n\nOK dabao to shuru karein.`)) return;
   renameDownloadRunning = true;
-  updateGlobalStatus("🏷️ Khule Short ka prompt padh rahe hain, dashboard prompts se match kar rahe hain...", "ready");
-  const prompts = allShorts.filter((s) => s && s.prompt).map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt).slice(0, 3000) }));
-  const res = await sendToBridge({ type: "NLM_COMMAND", mode: download === false ? "rename_only" : "rename_download", prompts: prompts, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
-  renameDownloadRunning = false;
-  if (res && res.success) {
-    const d = res.data || {};
-    const didDownload = !!(d.downloaded === true || (typeof d.downloadLocation === "string" && d.downloadLocation.trim().length > 0));
-    if (d.matchedNumber !== undefined && d.matchedNumber !== null && download !== false && didDownload) {
-      markCardDownloaded(Number(d.matchedNumber), true);
+  const btnDl = document.getElementById("btn-rename-download");
+  const btnRo = document.getElementById("btn-rename-only");
+  if (btnDl) btnDl.disabled = true;
+  if (btnRo) btnRo.disabled = true;
+  setManualRenameStatus(`🏷️ Khule item ka prompt padh rahe hain (${prompts.length} prompts se match)...`, "ready");
+  try {
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: download === false ? "rename_only" : "rename_download", prompts: prompts, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
+    if (res && (res.success || res.ok)) {
+      const d = res.data || {};
+      const didDownload = !!(d.downloaded === true || (typeof d.downloadLocation === "string" && d.downloadLocation.trim().length > 0));
+      if (d.matchedNumber !== undefined && d.matchedNumber !== null && download !== false && didDownload) {
+        markCardDownloaded(Number(d.matchedNumber), true);
+      }
+      setManualRenameStatus(`✓ Rename${didDownload ? " + Download" : ""} ho gaya: "${d.oldTitle || ""}" → "${d.newTitle || ""}"${d.downloadLocation ? ` (Download: ${d.downloadLocation})` : ""}`, "success");
+    } else {
+      setManualRenameStatus(`⚠️ ${modeLabel} nahi hua: ${res?.error || "NotebookLM se response nahi mila."}`, "error");
     }
-    updateGlobalStatus(`✓ Rename${didDownload ? " + Download" : ""} ho gaya: "${d.oldTitle || ""}" → "${d.newTitle || ""}"${d.downloadLocation ? ` (Download: ${d.downloadLocation})` : ""}`, "success");
-  } else {
-    updateGlobalStatus(`⚠️ Rename + Download nahi hua: ${res?.error || "NotebookLM se response nahi mila."}`, "error");
+  } finally {
+    renameDownloadRunning = false;
+    if (btnDl) btnDl.disabled = false;
+    if (btnRo) btnRo.disabled = false;
   }
 };
 function setupRenameDownloadControls() {
