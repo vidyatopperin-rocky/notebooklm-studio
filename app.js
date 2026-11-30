@@ -1694,7 +1694,9 @@ function renderAiAutoPanel() {
     if (aiExistingRunning || (ex && ex.status === "renaming")) {
       box.textContent = "⏳ Abhi 'Bane hue Rename + Download' chal raha hai — khatam hone par Auto-Batch chalega.";
     } else if (nlmState.settings && nlmState.settings.autoRenameDownload) {
-      box.textContent = "☑️ Auto Rename + Download ON hai — Start Auto-Batch dabane par banne ke ~30 min baad khud rename + download hoga.";
+      box.textContent = (nlmState.resumeAtMs && nlmState.resumeAtMs > Date.now())
+        ? ("☑️ Auto Rename + Download ON hai · ⏰ Agla auto-resume: " + fmtTime(nlmState.resumeAtMs))
+        : "☑️ Auto Rename + Download ON hai — Start Auto-Batch dabane par banne ke ~30 min baad khud rename + download hoga.";
     } else {
       box.textContent = "";
     }
@@ -2008,10 +2010,6 @@ window.startAiAutoFlow = async function (opts) {
     renderResumeBanner();
     return;
   }
-  if (!auto) {
-    const ok = confirm("🤖 AI Auto shuru karein?\n\n1) Pehle pending prompts ek-ek karke NotebookLM mein bheje jayenge.\n2) Phir ~30 min wait hoga jab tak video/audio ban jayein.\n3) Phir Studio ke items ka prompt padh ke match kiya jayega — mila to sahi title + download, nahi mila to skip.\n4) Limit aane par agla batch apne aap resume hoga (auto-resume ON ho jayega).\n\nDashboard tab khula rakhna behtar hai; band ho jaye to bhi progress extension mein save rehta hai.");
-    if (!ok) return;
-  }
   // Agla batch apne aap chale, isliye auto-resume is run ke liye ON karo (Rocky band kar sakta hai).
   if (!nlmState.settings.autoResume) {
     nlmState.settings.autoResume = true;
@@ -2030,7 +2028,7 @@ window.startAiAutoFlow = async function (opts) {
   renderAiAutoPanel();
   renderAiExistingPanel();
   updateGlobalStatus("🤖 AI Auto: batch bhej rahe hain...", "ready");
-  await startAutoBatch({ auto: auto, onOutputSent: (num) => { if (sentNumbers.indexOf(num) < 0) sentNumbers.push(num); } });
+  await startAutoBatch({ auto: auto, suppressAlerts: true, onOutputSent: (num) => { if (sentNumbers.indexOf(num) < 0) sentNumbers.push(num); } });
   if (aiAutoStopPending) {
     aiAutoStopPending = false;
     nlmState.aiAuto.status = "stopped";
@@ -2059,6 +2057,7 @@ window.startAiAutoFlow = async function (opts) {
   nlmState.aiAuto.counts.sent = sentNumbers.length;
   persistState({ aiAuto: nlmState.aiAuto });
   renderAiAutoPanel();
+  addLog("⏳ Batch bheja ja chuka (P" + nlmState.aiAuto.batchStart + "–P" + nlmState.aiAuto.batchEnd + ") — ab ~30 min wait + auto rename/download shuru...", "ready");
   startAiAutoPolling();
   const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai", prompts: sentItems, batchStart: nlmState.aiAuto.batchStart, batchEnd: nlmState.aiAuto.batchEnd, sentNumbers: sentNumbers.slice(), download: true, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
   const okStart = !!(res && (res.success || res.ok));
@@ -2161,7 +2160,8 @@ async function resumeAiAutoAfterReload() {
 }
 function setupAutoBatchControls() {
   document.getElementById("btn-start-batch")?.addEventListener("click", () => {
-    if (nlmState.settings && nlmState.settings.autoRenameDownload) startAiAutoFlow();
+    const autoRd = !!(document.getElementById("opt-auto-rename-download")?.checked || (nlmState.settings && nlmState.settings.autoRenameDownload));
+    if (autoRd) startAiAutoFlow();
     else startAutoBatch();
   });
   document.getElementById("btn-stop-batch")?.addEventListener("click", () => {
@@ -2341,6 +2341,7 @@ async function waitForGenerationFinish(point) {
 
 async function startAutoBatch(opts) {
   const auto = !!(opts && opts.auto === true);
+  const suppressAlerts = !!(opts && opts.suppressAlerts === true);
   if (batchRunning || aiExistingRunning) return;
   clearAutoResumeTimer();
 
@@ -2374,7 +2375,7 @@ async function startAutoBatch(opts) {
   const pendingShorts = getPendingList();
 
   if (pendingShorts.length === 0) {
-    if (!auto) alert(`🎉 Saare ${allShorts.length} prompts pehle se completed hain!\n\nNaye prompts daalein ya fir 'Reset Ticks' dabakar dubara shuru karein.`);
+    if (!auto && !suppressAlerts) alert(`🎉 Saare ${allShorts.length} prompts pehle se completed hain!\n\nNaye prompts daalein ya fir 'Reset Ticks' dabakar dubara shuru karein.`);
     persistState({ status: "done", resumeFromPoint: null });
     renderResumeBanner();
     return;
@@ -2404,7 +2405,7 @@ async function startAutoBatch(opts) {
     if (auto) {
       addLog("Auto-resume: connection nahi mila, 10 min baad dobara koshish.", "error");
       scheduleAutoResume(Date.now() + 10 * 60 * 1000);
-    } else {
+    } else if (!suppressAlerts) {
       alert(`Connection Error:\n\n${reason}\n\nKripya sure karein ki:\n1. NotebookLM notebook ka tab open hai.\n2. Extension active hai.`);
     }
     return;
@@ -2412,7 +2413,7 @@ async function startAutoBatch(opts) {
   if (statusCheck.quotaExhausted) {
     updateGlobalStatus(`🛑 Quota Khatam: ${statusCheck.error || "AI usage limit reached."}`, "error");
     handleLimitHit(pendingShorts[0].number, statusCheck.error || "AI usage limit reached.", auto);
-    if (!auto) alert(`🛑 NotebookLM AI Usage Limit Poori Tarah Khatam!\n\n${statusCheck.error || "All features will be available after reset time."}\n\nAbhi naye prompts generate nahi ho sakte.\nResume point saved: Prompt P${pendingShorts[0].number}.`);
+    if (!auto && !suppressAlerts) alert(`🛑 NotebookLM AI Usage Limit Poori Tarah Khatam!\n\n${statusCheck.error || "All features will be available after reset time."}\n\nAbhi naye prompts generate nahi ho sakte.\nResume point saved: Prompt P${pendingShorts[0].number}.`);
     return;
   }
 
@@ -2556,21 +2557,21 @@ async function startAutoBatch(opts) {
       document.querySelectorAll(".short-card").forEach((c) => c.classList.remove("running"));
       updateGlobalStatus(`🛑 Quota Khatam: ${errStr}. Batch rok diya gaya. Resume point: Prompt P${item.number}.`, "error");
       handleLimitHit(item.number, errStr, auto);
-      if (!auto) alert(`🛑 NotebookLM AI Usage Limit Poori Tarah Khatam!\n\n${errStr}\n\nBatch yahin RUK GAYA HAI.\nResume point saved: Prompt P${item.number} (agli baar yahin se shuru hoga).`);
+      if (!auto && !suppressAlerts) alert(`🛑 NotebookLM AI Usage Limit Poori Tarah Khatam!\n\n${errStr}\n\nBatch yahin RUK GAYA HAI.\nResume point saved: Prompt P${item.number} (agli baar yahin se shuru hoga).`);
       break;
     }
 
     if (res?.timedOut) {
       stopBatchWith("unknown", errStr, item.number);
       updateGlobalStatus(`🛑 Point ${item.number}: ${errStr}`, "error");
-      if (!auto) alert(`🛑 NotebookLM se jawab nahi aaya (Prompt P${item.number}).\n\nPehle NotebookLM Studio mein dekh lein ki ye prompt start hua ya nahi.\n- Start ho gaya: us card ko ✓ Done karein, phir Resume dabayein.\n- Nahi hua: seedha Resume dabayein.`);
+      if (!auto && !suppressAlerts) alert(`🛑 NotebookLM se jawab nahi aaya (Prompt P${item.number}).\n\nPehle NotebookLM Studio mein dekh lein ki ye prompt start hua ya nahi.\n- Start ho gaya: us card ko ✓ Done karein, phir Resume dabayein.\n- Nahi hua: seedha Resume dabayein.`);
       break;
     }
 
     if (errStr.toLowerCase().includes("not open") || errStr.toLowerCase().includes("receiving end does not exist")) {
       stopBatchWith("error", errStr, item.number);
       updateGlobalStatus(`🛑 NotebookLM tab nahi mil raha hai! Kripya notebook open karein.`, "error");
-      if (!auto) alert(`🛑 NotebookLM Tab nahi mil raha hai!\n\nKripya apne browser mein NotebookLM notebook ka tab open karein aur dobara try karein.\nResume point saved: Prompt P${item.number}.`);
+      if (!auto && !suppressAlerts) alert(`🛑 NotebookLM Tab nahi mil raha hai!\n\nKripya apne browser mein NotebookLM notebook ka tab open karein aur dobara try karein.\nResume point saved: Prompt P${item.number}.`);
       break;
     }
 
@@ -2582,7 +2583,7 @@ async function startAutoBatch(opts) {
     if (isSafetyAbort) {
       stopBatchWith("error", errStr, item.number);
       updateGlobalStatus(`🛑 Safety Abort: ${errStr}. Batch ROK diya gaya hai.`, "error");
-      if (!auto) alert(`🛑 Safety Lock Activated!\n\n${errStr}\n\nBatch ko yahan ROK diya gaya hai taaki galat format ya khali video na bane.`);
+      if (!auto && !suppressAlerts) alert(`🛑 Safety Lock Activated!\n\n${errStr}\n\nBatch ko yahan ROK diya gaya hai taaki galat format ya khali video na bane.`);
       break;
     }
 
@@ -2590,7 +2591,7 @@ async function startAutoBatch(opts) {
     if (consecutiveErrors >= 2) {
       stopBatchWith("error", errStr, item.number);
       updateGlobalStatus(`🛑 Consecutive Errors (${consecutiveErrors}): ${errStr}. Batch rok diya gaya hai. Resume point: P${item.number}.`, "error");
-      if (!auto) alert(`🛑 Batch Stopped!\n\nLagataar ${consecutiveErrors} prompts par error aaya:\n${errStr}`);
+      if (!auto && !suppressAlerts) alert(`🛑 Batch Stopped!\n\nLagataar ${consecutiveErrors} prompts par error aaya:\n${errStr}`);
       break;
     }
 
@@ -2604,7 +2605,7 @@ async function startAutoBatch(opts) {
     persistState({ status: "done", resumeFromPoint: null, resumeAtMs: null, lastMessage: "All prompts done" });
     renderResumeBanner();
     updateGlobalStatus(`🎉 Mubarak ho! Saare ${allShorts.length} Prompts successfully generate ho chuke hain!`, "success");
-    if (!auto) alert(`🎉 Mubarak ho! Saare ${allShorts.length} Prompts successfully generate ho chuke hain!`);
+    if (!auto && !suppressAlerts) alert(`🎉 Mubarak ho! Saare ${allShorts.length} Prompts successfully generate ho chuke hain!`);
   } else if (wasStopped && nlmState.status === "running") {
     // plain user Stop: preserve current resumeFromPoint if still pending, else first remaining
     const curRp = nlmState.resumeFromPoint;
@@ -2796,7 +2797,8 @@ async function initResumeState() {
     });
   });
   document.getElementById("btn-resume-now")?.addEventListener("click", () => {
-    if ((nlmState.settings && nlmState.settings.autoRenameDownload) || (nlmState.aiAuto && nlmState.aiAuto.enabled)) startAiAutoFlow();
+    const autoRd = !!(document.getElementById("opt-auto-rename-download")?.checked || (nlmState.settings && nlmState.settings.autoRenameDownload) || (nlmState.aiAuto && nlmState.aiAuto.enabled));
+    if (autoRd) startAiAutoFlow();
     else startAutoBatch();
   });
   document.getElementById("btn-clear-resume")?.addEventListener("click", clearResumePoint);
