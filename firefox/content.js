@@ -1916,35 +1916,45 @@ const NLM_LANG_PACKS = {
     }
     return null;
   }
+  function findRowMoreButtonByTitles(titles, itemType) {
+    const wanted = (titles || []).map((s) => String(s || "").trim()).filter(Boolean);
+    if (!wanted.length) return null;
+    const snap = listStudioArtifactsSync().items;
+    for (const t of wanted) {
+      const hit = snap.find((it) => it.title === t && (!itemType || itemType === "unknown" || it.type === itemType))
+        || snap.find((it) => it.title === t);
+      if (hit && hit.moreBtn && isVisible(hit.moreBtn)) return hit.moreBtn;
+    }
+    return null;
+  }
   // v7.10.0: moreBtnOverride = is artifact ki row ka 3-dot button (audio ke liye: Download sirf row ke
   // menu mein hota hai, header mein nahi — 27 Nov 2026 live check). Override mile to wahi menu kholo.
-  async function clickDownloadButton(moreBtnOverride, itemType) {
-    if (String(itemType || "").toLowerCase() !== "audio") {
+  async function clickDownloadButton(moreBtnOverride, itemType, titleHints) {
+    const isAudio = String(itemType || "").toLowerCase() === "audio";
+    if (!isAudio) {
       const btn = findHeaderDownloadButton();
       if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
     }
-    // Fallback (Rocky: kabhi 3-dot mein aata hai): open the ... menu, then Download inside it.
+    // Fallback (or primary for audio): open the artifact's 3-dot menu, then Download inside it.
     let more = (moreBtnOverride && isVisible(moreBtnOverride)) ? moreBtnOverride : null;
+    if (!more && Array.isArray(titleHints) && titleHints.length) {
+      more = findRowMoreButtonByTitles(titleHints, itemType);
+    }
     if (!more) more = findDetailMoreButton();
-    if (!more && String(itemType || "").toLowerCase() === "audio") {
+    if (!more && isAudio) {
       const btn = findHeaderDownloadButton();
       if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
     }
-    if (!more) {
-      const studioScope = findStudioContainerPassive() || document;
-      for (const el of studioScope.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
-        if (!isVisible(el)) continue;
-        if (el.closest("[aria-label*='source' i], [class*='source-panel' i], [class*='sources' i]")) continue;
-        const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
-        const t = (el.innerText || el.textContent || "").trim().toLowerCase();
-        if (aria === "more" || aria.includes("more option") || aria.includes("more action") || t === "more_vert" || t === "\u22ef" || t === "\u2026") { more = el; break; }
-      }
-    }
-    if (!more) return { ok: false, error: "Download button header mein nahi mila, aur 3-dot menu bhi nahi mila." };
+    if (!more) return { ok: false, error: "Download button header mein nahi mila, aur is item ka 3-dot menu bhi nahi mila." };
+    try { more.scrollIntoView({ block: "nearest" }); } catch (e) {}
+    await pause(200);
     selectElementCleanly(more);
-    await pause(900);
     const menu = document.querySelector(".cdk-overlay-container") || document;
-    const inMenu = findClickableByWords(menu, NLM_CONFIG.words.download, null, 120);
+    let inMenu = null;
+    for (let i = 0; i < 6 && !inMenu; i++) {
+      await pause(350);
+      inMenu = findClickableByWords(menu, NLM_CONFIG.words.download, null, 120);
+    }
     if (!inMenu || isElementDisabled(inMenu)) {
       try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); } catch (e) {}
       await pause(300);
@@ -1955,6 +1965,8 @@ const NLM_LANG_PACKS = {
   }
   async function renameViaMoreMenu(moreBtn, newTitle) {
     if (!moreBtn || !isVisible(moreBtn)) return { ok: false, error: "3-dot button nahi mila." };
+    try { moreBtn.scrollIntoView({ block: "nearest" }); } catch (e) {}
+    await pause(200);
     selectElementCleanly(moreBtn);
     await pause(900);
     const menu = document.querySelector(".cdk-overlay-container") || document;
@@ -2042,7 +2054,9 @@ const NLM_LANG_PACKS = {
           renamed = readArtifactTitle() === newTitle;
         }
         if (!renamed) {
-          const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn)) ? opts.moreBtn : findDetailMoreButton();
+          const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn))
+            ? opts.moreBtn
+            : (findRowMoreButtonByTitles([oldTitle, newTitle], opts.itemType) || findDetailMoreButton());
           if (fallbackMore) {
             const viaMenu = await renameViaMoreMenu(fallbackMore, newTitle);
             if (viaMenu.ok) renamed = true;
@@ -2056,11 +2070,11 @@ const NLM_LANG_PACKS = {
       if (opts.download !== false) {
         await sendPrepareDownloadMessage(opts.downloadFolder || "", newTitle);
         await pause(200);
-        dl = await clickDownloadButton(opts.moreBtn || null, opts.itemType);
-        if (!dl.ok) return { success: false, error: dl.error, data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
+        dl = await clickDownloadButton(opts.moreBtn || null, opts.itemType, [newTitle, oldTitle]);
+        if (!dl || !dl.ok) return { success: false, error: (dl && dl.error) || "Download button click nahi ho saka.", data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
         await pause(2000);
       }
-      return { success: true, action: "rename_download", message: `Rename + Download ho gaya: "${oldTitle}" -> "${newTitle}"${dl ? ` (Download: ${dl.location}).` : " (sirf rename)."}`, data: { oldTitle, newTitle, matchedNumber: match.number, renamed, downloadLocation: dl ? dl.location : null } };
+      return { success: true, action: "rename_download", message: `Rename + Download ho gaya: "${oldTitle}" -> "${newTitle}"${dl && dl.ok ? ` (Download: ${dl.location}).` : " (sirf rename)."}`, data: { oldTitle, newTitle, matchedNumber: match.number, renamed, downloadLocation: (dl && dl.ok) ? dl.location : null } };
     }
   }
   async function renameDownloadFlow(prompts, opts) {
@@ -2134,7 +2148,7 @@ const NLM_LANG_PACKS = {
       meta = meta.replace(titleLow, " ");
     }
     const html = (row.innerHTML || "").toLowerCase();
-    if (/audio_spark|headphones|volume_up|graphic_eq/.test(html) || /\b(audio overview|deep dive|critique|debate|the brief)\b/i.test(meta)) {
+    if (/audio_spark|audio_overview|headphones|volume_up|graphic_eq|podcasts|audiotrack|music_note|\bmic\b/.test(html) || /\b(audio overview|deep dive|critique|debate|the brief)\b/i.test(meta)) {
       return "audio";
     }
     if (/video_spark|videocam|movie|smart_display|play_circle/.test(html) || /\b(video overview|explainer|cinematic|bite-sized|9:16)\b/i.test(meta)) {

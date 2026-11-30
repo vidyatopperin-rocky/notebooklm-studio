@@ -347,6 +347,7 @@ function saveDownloadedState() {
   try {
     localStorage.setItem("vt_downloaded_points", JSON.stringify(Array.from(downloadedPoints)));
   } catch (e) {}
+  scheduleBackup();
 }
 
 window.toggleCardDownloaded = function (num) {
@@ -377,9 +378,12 @@ function syncDownloadedFromAiItems(items) {
   let changed = false;
   for (const e of items) {
     if (!e || e.number === null || e.number === undefined) continue;
-    if (e.result === "renamed" || e.result === "done" || e.download) {
+    const didDownload = e.download === true ||
+      (typeof e.download === "string" && e.download.trim().length > 0) ||
+      (typeof e.downloadLocation === "string" && e.downloadLocation.trim().length > 0);
+    if (didDownload) {
       const n = Number(e.number);
-      if (!isNaN(n) && !downloadedPoints.has(n)) {
+      if (!isNaN(n) && allShorts.some((s) => s.number === n) && !downloadedPoints.has(n)) {
         downloadedPoints.add(n);
         changed = true;
         const card = document.getElementById(`short-card-${n}`);
@@ -1606,10 +1610,11 @@ window.renameDownloadCurrentShort = async function (download) {
   renameDownloadRunning = false;
   if (res && res.success) {
     const d = res.data || {};
-    if (d.matchedNumber !== undefined && d.matchedNumber !== null && download !== false) {
+    const didDownload = !!(d.downloaded === true || (typeof d.downloadLocation === "string" && d.downloadLocation.trim().length > 0));
+    if (d.matchedNumber !== undefined && d.matchedNumber !== null && download !== false && didDownload) {
       markCardDownloaded(Number(d.matchedNumber), true);
     }
-    updateGlobalStatus(`✓ Rename + Download ho gaya: "${d.oldTitle || ""}" → "${d.newTitle || ""}"${d.downloadLocation ? ` (Download: ${d.downloadLocation})` : ""}`, "success");
+    updateGlobalStatus(`✓ Rename${didDownload ? " + Download" : ""} ho gaya: "${d.oldTitle || ""}" → "${d.newTitle || ""}"${d.downloadLocation ? ` (Download: ${d.downloadLocation})` : ""}`, "success");
   } else {
     updateGlobalStatus(`⚠️ Rename + Download nahi hua: ${res?.error || "NotebookLM se response nahi mila."}`, "error");
   }
