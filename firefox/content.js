@@ -174,6 +174,13 @@ const NLM_LANG_PACKS = {
     const style = window.getComputedStyle(el);
     return style.display !== "none" && style.visibility !== "hidden" && parseFloat(style.opacity || "1") > 0.05;
   }
+  // v7.10.3: snapshot mein rakha hua button list dobara render hone par DETACH ho sakta hai —
+  // isVisible us par bhi kabhi-kabhi true de sakta hai (rect cache), isliye live check alag hai.
+  function isLiveButton(el) {
+    if (!el) return false;
+    if (el.isConnected === false) return false;
+    return isVisible(el);
+  }
 
   function selectElementCleanly(target) {
     if (!target) return false;
@@ -1923,7 +1930,63 @@ const NLM_LANG_PACKS = {
     for (const t of wanted) {
       const hit = snap.find((it) => it.title === t && (!itemType || itemType === "unknown" || it.type === itemType))
         || snap.find((it) => it.title === t);
-      if (hit && hit.moreBtn && isVisible(hit.moreBtn)) return hit.moreBtn;
+      if (hit && hit.moreBtn && isLiveButton(hit.moreBtn)) return hit.moreBtn;
+    }
+    return null;
+  }
+  // v7.10.3: khule hue item ki row ka 3-dot button TAAZA dhoondho — snapshot wala stale ho sakta
+  // hai, aur row virtualized list mein scroll se bahar bhi ho sakti hai. Order: (1) fresh sync
+  // snapshot, title+type phir title; (2) active audio row; (3) poori list ka scroll-scan;
+  // (4) live DOM scan — row ka text khule title se mile to uska more button. Title se match
+  // sirf tab karo jab wo title list mein EK hi baar ho — "Audio Overview" jaisa title kai
+  // rows mein ek jaisa hota hai, usse match karne par GALAT row ka menu khul jayega. (Dhyan:
+  // "Episode-12"/"Shorts-5" bhi default-pattern titles hain, par list mein unique hote hain —
+  // unhe match karna sahi hai.) Kuch na mile to null — random row ka button kabhi mat do.
+  async function resolveRowMoreButton(titles, itemType) {
+    const wanted = (titles || []).map((s) => String(s || "").trim()).filter(Boolean);
+    if (!wanted.length) return null;
+    const uniqueTitles = (items) => {
+      const counts = new Map();
+      for (const it of items) counts.set(it.title, (counts.get(it.title) || 0) + 1);
+      return new Set(wanted.filter((t) => counts.get(t) === 1));
+    };
+    const pick = (items) => {
+      const ok = uniqueTitles(items);
+      for (const t of wanted) {
+        if (!ok.has(t)) continue;
+        const hit = items.find((it) => it.title === t && (!itemType || itemType === "unknown" || it.type === itemType))
+          || items.find((it) => it.title === t);
+        if (hit && hit.moreBtn && isLiveButton(hit.moreBtn)) return hit.moreBtn;
+      }
+      return null;
+    };
+    let btn = pick(listStudioArtifactsSync().items);
+    if (btn) return btn;
+    const active = findActiveAudioRow(wanted[0]);
+    if (active && active.moreBtn && isLiveButton(active.moreBtn)) return active.moreBtn;
+    try {
+      const full = await listStudioArtifacts();
+      btn = pick(full.items);
+      if (btn) return btn;
+    } catch (e) {}
+    const studio = findStudioContainerPassive() || document;
+    const liveRows = [];
+    for (const el of studio.querySelectorAll(NLM_CONFIG.selectors.clickables)) {
+      if (!isLiveButton(el)) continue;
+      if (el.closest("[aria-label*='source' i], [class*='source-panel' i], [class*='sources' i]")) continue;
+      const aria = (el.getAttribute("aria-label") || "").trim().toLowerCase();
+      const t = (el.innerText || el.textContent || "").trim().toLowerCase();
+      if (!(aria === "more" || aria.includes("more option") || aria.includes("more action") || t === "more_vert" || t === "⋯" || t === "…")) continue;
+      const row = el.closest(".artifact-item-button, [role='listitem'], mat-list-item, .studio-item, .artifact-card, li, [role='option']") || el.parentElement;
+      const rowLines = (row ? (row.innerText || row.textContent || "") : "").split("\n").map((s) => s.trim()).filter(Boolean);
+      liveRows.push({ el, rowLines });
+    }
+    const liveCounts = new Map();
+    for (const r of liveRows) for (const w of wanted) if (r.rowLines.indexOf(w) >= 0) liveCounts.set(w, (liveCounts.get(w) || 0) + 1);
+    for (const r of liveRows) {
+      for (const w of wanted) {
+        if (liveCounts.get(w) === 1 && r.rowLines.indexOf(w) >= 0) return r.el;
+      }
     }
     return null;
   }
@@ -1936,9 +1999,9 @@ const NLM_LANG_PACKS = {
       if (btn && !isElementDisabled(btn)) { selectElementCleanly(btn); return { ok: true, location: "header" }; }
     }
     // Fallback (or primary for audio): open the artifact's 3-dot menu, then Download inside it.
-    let more = (moreBtnOverride && isVisible(moreBtnOverride)) ? moreBtnOverride : null;
+    let more = (moreBtnOverride && isLiveButton(moreBtnOverride)) ? moreBtnOverride : null;
     if (!more && Array.isArray(titleHints) && titleHints.length) {
-      more = findRowMoreButtonByTitles(titleHints, itemType);
+      more = await resolveRowMoreButton(titleHints, itemType);
     }
     if (!more) more = findDetailMoreButton();
     if (!more && isAudio) {
@@ -2038,6 +2101,18 @@ const NLM_LANG_PACKS = {
   function readActivePlayerTitle() {
     const studio = findStudioContainerPassive();
     if (!studio) return "";
+    // Pehle: docked player ka title textbox — uska title VALUE mein hota hai, text mein nahi.
+    // (Audio ka player neeche dock hota hai; uska input "Artifact title" aria-label wala bhi ho
+    // sakta hai — wo readArtifactTitle se mil jata hai — ya bina label ke bhi.) Sources search
+    // box aur Chat box ko kabhi mat chhuno: sirf player/audio containers, list rows ke andar
+    // wale inputs ko chhodo.
+    for (const inp of studio.querySelectorAll("input[type='text'], input:not([type]), textarea")) {
+      if (!isVisible(inp)) continue;
+      if (inp.closest(".artifact-item-button, [role='listitem'], mat-list-item, [aria-label*='source' i], [class*='source' i], [class*='chat' i]")) continue;
+      if (!inp.closest("[class*='player' i], [class*='audio' i], [class*='docked' i], [class*='bottom-bar' i], [class*='playback' i]")) continue;
+      const v = String(inp.value || "").trim();
+      if (v && v.length < 150 && !/^(studio|audio overview|video overview|notes)$/i.test(v)) return v;
+    }
     for (const el of studio.querySelectorAll("[data-testid='artifact-title'], [class*='player' i] [class*='title' i], [class*='audio' i] [class*='title' i], h2, h3")) {
       if (!isVisible(el)) continue;
       if (el.closest(".artifact-item-button, [role='listitem'], mat-list-item, [aria-label*='source' i], [class*='source' i]")) continue;
@@ -2046,9 +2121,27 @@ const NLM_LANG_PACKS = {
     }
     return "";
   }
-  function findActiveAudioRow() {
+  function findActiveAudioRow(openTitle) {
     const snap = listStudioArtifactsSync().items;
     if (!snap.length) return null;
+    // v7.10.3: khule hue Audio ki row ko pehle uske TITLE se pehchano — audio pause ho to row
+    // mein Pause icon nahi hota, aur .active class bhi nahi hoti. Title se match sirf tab
+    // karo jab wo title list mein EK hi baar ho (duplicate default titles se galat row milegi).
+    const want = String(openTitle || "").trim();
+    if (want && snap.filter((it) => it.title === want).length === 1) {
+      const byTitle = snap.find((it) => it.title === want && it.type === "audio")
+        || snap.find((it) => it.title === want);
+      if (byTitle) return byTitle;
+    }
+    // Kya abhi koi audio sach mein baj raha hai? Docked player mein Pause button dikhe to haan.
+    // graphic_eq icon akele playing ka sign NAHI hai — har audio row mein wahi icon ho sakta
+    // hai; paused audio par pehli row galat pick ho jati. Isliye eq icon sirf tab gino jab
+    // audio abhi baj raha ho.
+    let playingNow = false;
+    try {
+      const studio = findStudioContainerPassive();
+      if (studio) playingNow = Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && (b.getAttribute("aria-label") || "").trim().toLowerCase() === "pause");
+    } catch (e) {}
     for (const it of snap) {
       const r = it.rowEl;
       if (!r || !r.isConnected) continue;
@@ -2056,13 +2149,19 @@ const NLM_LANG_PACKS = {
           r.querySelector("[aria-selected='true'], [aria-pressed='true'], .playing, .active")) {
         return it;
       }
-      const hasPause = Array.from(r.querySelectorAll("button, [role='button'], mat-icon")).some((b) => {
+      const rowBtns = Array.from(r.querySelectorAll("button, [role='button'], mat-icon"));
+      const hasPauseBtn = rowBtns.some((b) => {
         if (!isVisible(b)) return false;
         const a = (b.getAttribute("aria-label") || "").trim().toLowerCase();
         const t = (b.innerText || b.textContent || "").trim().toLowerCase();
-        return a === "pause" || t === "pause" || t === "graphic_eq" || t === "equalizer";
+        return a === "pause" || t === "pause";
       });
-      if (hasPause) return it;
+      if (hasPauseBtn) return it;
+      if (playingNow && rowBtns.some((b) => {
+        if (!isVisible(b)) return false;
+        const t = (b.innerText || b.textContent || "").trim().toLowerCase();
+        return t === "graphic_eq" || t === "equalizer";
+      })) return it;
     }
     const audios = snap.filter((it) => it.type === "audio");
     if (audios.length === 1) return audios[0];
@@ -2087,7 +2186,7 @@ const NLM_LANG_PACKS = {
         }
       }
       if (!opts.moreBtn && (effectiveType === "audio" || !oldTitle)) {
-        activeRow = findActiveAudioRow();
+        activeRow = findActiveAudioRow(oldTitle);
         if (activeRow) {
           if (!oldTitle) oldTitle = activeRow.title || "";
           if (!effectiveType && activeRow.type && activeRow.type !== "unknown") effectiveType = activeRow.type;
@@ -2404,22 +2503,52 @@ const NLM_LANG_PACKS = {
   }
   // Audio ka prompt: seedha "View prompt" dikhe to wahi; nahi to row ke 3-dot menu mein hota hai
   // (live check 27 Nov 2026: Share, Rename, Download, View prompt and sources, Open in new tab, Delete).
+  // v7.10.3 FIX (Rocky ka 30 Nov test — Shorts chalte the, Audio hamesha fail hota tha):
+  // Audio ke detail mein "View prompt" button hota hi NAHI, isliye `direct` yahan hamesha fail
+  // hota hai. Pehle wala code phir yahin haar maan leta tha: item.moreBtn nahi mila to seedha
+  // "'View prompt' button nahi mila" error wapas. Manual flow mein (khula hua Audio, bina
+  // moreBtn/itemType ke) moreBtn aksar null hota tha — title field se title nahi milta, pause
+  // hua Audio row mein Pause icon nahi hota, aur findDetailMoreButton list rows ko jaan-boojh
+  // kar skip karta hai — isliye Audio kabhi prompt tak pahunch hi nahi pata tha. Ab: khule item
+  // ke saare title jama karo, row ka 3-dot button TAAZA dhoondho (sync snapshot, active row,
+  // poori list ka scroll-scan, live DOM), menu khulne ka poll karo, aur ek candidate fail ho
+  // to agla try karo. Random row ka menu kabhi mat kholo — galat prompt padhna, prompt na
+  // padhne se zyada kharab hai.
   async function readPromptFromDetailForAudio(item) {
     const direct = await readPromptFromDetail();
     if (direct.ok) return direct;
-    if (!item || !item.moreBtn || !isVisible(item.moreBtn)) return direct;
-    try { item.moreBtn.scrollIntoView({ block: "nearest" }); } catch (e) {}
-    await pause(300);
-    selectElementCleanly(item.moreBtn);
-    await pause(900);
-    const menu = document.querySelector(".cdk-overlay-container") || document;
-    const inMenu = findClickableByWords(menu, NLM_CONFIG.words.viewPrompt, null, 120);
-    if (!inMenu || isElementDisabled(inMenu)) {
-      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); } catch (e) {}
-      await pause(400);
-      return direct; // menu mein View prompt nahi mila — original error wapas
+    const titles = [];
+    const pushTitle = (t) => { t = String(t || "").trim(); if (t && titles.indexOf(t) < 0) titles.push(t); };
+    pushTitle(item && item.title);
+    pushTitle(readArtifactTitle());
+    pushTitle(readActivePlayerTitle());
+    const seenBtns = new Set();
+    const candidates = [];
+    const addBtn = (b) => { if (b && isLiveButton(b) && !seenBtns.has(b)) { seenBtns.add(b); candidates.push(b); } };
+    addBtn(item && item.moreBtn);
+    addBtn(await resolveRowMoreButton(titles, item && item.type));
+    addBtn(findDetailMoreButton());
+    for (const more of candidates) {
+      try { more.scrollIntoView({ block: "nearest" }); } catch (e) {}
+      await pause(300);
+      selectElementCleanly(more);
+      let inMenu = null;
+      for (let i = 0; i < 6 && !inMenu; i++) {
+        await pause(400);
+        const menu = document.querySelector(".cdk-overlay-container") || document;
+        inMenu = findClickableByWords(menu, NLM_CONFIG.words.viewPrompt, null, 120);
+        if (inMenu && isElementDisabled(inMenu)) inMenu = null;
+      }
+      if (!inMenu) {
+        try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); } catch (e) {}
+        await pause(300);
+        continue;
+      }
+      const res = await readPromptFromDialogButton(inMenu);
+      if (res.ok) return res;
+      return res; // menu mila aur dialog khula, par prompt nahi padha — yehi asli error hai
     }
-    return readPromptFromDialogButton(inMenu);
+    return { ok: false, error: "Audio ka 'View prompt' button detail panel mein nahi hota — wo us Audio ki Studio row ke 3-dot menu mein hota hai, aur row ka menu nahi mila. Audio ki row ko Studio list mein dikhao (scroll karke), phir dobara try karo. (" + (direct.error || "View prompt nahi mila") + ")" };
   }
 
   // ---- Generation khatam hone ka wait: har 2 min mein check, ~30 min expected, max 2 ghante ----
@@ -2930,7 +3059,8 @@ const NLM_LANG_PACKS = {
     globalThis.__NLM_TEST__ = {
       generateVideoFlow, generateAudioFlow, generateStudioFlow, applyChoices, selectedChoices, getActiveDialog, findChoice, configureChatFlow, researchFlow, scanUiFlow, chatFlow, addSourceFlow, setLanguageFlow, checkQuotaExhaustion, getFormatRadioButtons,
       isRadioSelected, getActiveVideoDialog, clickGenerateButtonInDialog, isGeneratingActive, renameDownloadFlow, matchPromptToTitle,
-      isDefaultTitle, classifyAutoAiItem, listStudioArtifactsSync, waitForGenerationDone, autoAiFlow, autoAiExistingFlow, autoAiRenamePass, buildAutoAiResumeSets, loadAutoAiState, renameDownloadCore
+      isDefaultTitle, classifyAutoAiItem, listStudioArtifactsSync, waitForGenerationDone, autoAiFlow, autoAiExistingFlow, autoAiRenamePass, buildAutoAiResumeSets, loadAutoAiState, renameDownloadCore,
+      readPromptFromDetailForAudio, resolveRowMoreButton, findActiveAudioRow, readActivePlayerTitle, findRowMoreButtonByTitles, isLiveButton
     };
   }
 

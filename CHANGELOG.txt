@@ -1,3 +1,33 @@
+v7.10.3 (30 Nov 2026) - Audio Rename + Download fix (Rocky ka test: Shorts chalte the, Audio hamesha fail hota tha):
+  1. ROOT CAUSE: Audio ke detail panel mein "View prompt" button hota hi NAHI — wo sirf us Audio ki
+     Studio row ke 3-dot menu mein hota hai (27 Nov live check). Purana readPromptFromDetailForAudio()
+     pehle direct button dhoondhta tha, nahi mila to item.moreBtn maangta tha — aur moreBtn nahi mila
+     to turant "'View prompt' button nahi mila" error de deta tha. Manual flow (khula hua Audio, bina
+     moreBtn/itemType ke) mein moreBtn aksar null hota tha: title field se title nahi milta tha, pause
+     hua Audio row mein Pause icon nahi hota, aur findDetailMoreButton list rows ko jaan-boojh kar skip
+     karta hai — isliye Audio prompt tak pahunch hi nahi pata tha, jabki row ka menu maujood tha.
+  2. FIX (content.js): readPromptFromDetailForAudio() ab haar nahi maanta — khule item ke saare title
+     jama karta hai (title field + docked player input VALUE + row title), phir naya helper
+     resolveRowMoreButton() se row ka 3-dot button TAAZA dhoondhta hai (fresh snapshot, active audio
+     row, poori list ka scroll-scan, live DOM scan), menu khulne ka poll karta hai (ek baar check nahi),
+     aur ek candidate fail ho to agla try karta hai. Title se match sirf tab jab wo title list mein EK
+     hi baar ho — duplicate titles ("Audio Overview" kai rows mein) se GALAT row ka menu kabhi nahi
+     khulta; aise case mein saaf audio-specific error aata hai. clickDownloadButton bhi ab wahi taaza
+     resolver use karta hai.
+  3. readActivePlayerTitle() ab docked player ke title textbox ki VALUE bhi padhta hai (pehle sirf
+     h2/h3 text dhoondhta tha — textbox ka title value mein hota hai). findActiveAudioRow() ab row ko
+     pehle title se pehchanta hai, aur graphic_eq icon ko playing ka sign sirf tab manta hai jab audio
+     abhi sach mein baj raha ho (docked player mein Pause dikhe) — warna paused audio par pehli row
+     galat pick ho jati thi. Stale (detach hue) snapshot buttons ko isLiveButton() se reject kiya jata hai.
+  4. Test: naya unit test test-audio-prompt-7.10.3.js (fake DOM) — 11/11 pass: Rocky ka exact case
+     (paused Audio, no detail View prompt, sahi row Episode-12 ka menu), stale moreBtn, duplicate-title
+     guard, video direct path, aur end-to-end renameDownloadCore (rename + 3-dot menu se download).
+     Purane tests (7.10.0: 31/33, 7.10.1: 27/30) mein 5 fail ab bhi hain — ye Rocky's short-title
+     scheme (Shorts-N/Episode-N) se hain, purane test ki expectation purani full-title scheme ki hai;
+     ye fail tumhare pristine 30 Nov code aur v7.10.2 code par bhi ek jaise aate hain, is fix se nahi aaye.
+  5. FIREFOX_EXTENSION.xpi phir se STALE tha (andar 29 Nov wala 148,458 bytes content.js, latest
+     161,595 bytes nahi) — .zip aur .xpi dono firefox/ se dobara banaye, ab identical hain.
+
 v7.10.2 (29 Nov 2026) - Fixes (Rocky ke rar ki checking par):
   1. FIREFOX_EXTENSION.xpi dobara banaya — purane .xpi mein 28 Nov wala code tha (content.js 129,601 bytes), latest 148,458 bytes wala nahi tha. Ab .zip aur .xpi dono latest source se hain.
   2. Version ek jaisa kiya — index.html pehle se app.js?v=7.10.2 maang raha tha, lekin manifest 7.10.1 par tha. Ab dono manifest 7.10.2.
