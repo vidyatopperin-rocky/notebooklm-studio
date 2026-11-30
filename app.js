@@ -274,24 +274,27 @@ let autoResumeTimer = null;
 let commandInFlight = false;
 
 document.addEventListener("DOMContentLoaded", () => {
-  initBrowserDetection();
+  const safeInit = (name, fn) => { try { fn(); } catch (e) { console.error("[init]", name, e); } };
+  safeInit("initBrowserDetection", initBrowserDetection);
   freshInstall = localStorage.getItem("vt_user_shorts") === null;
-  loadShortsData();
-  loadCompletedState();
-  loadDownloadedState();
-  renderAllShortsCards();
-  setupFilterAndSearch();
-  setupCardManagement();
-  setupAutoSplit();
-  setupAutoBatchControls();
-  setupRenameDownloadControls();
-  setupAiAutoControls();
-  document.getElementById("btn-open-notebooklm")?.addEventListener("click", () => {
-    window.open("https://notebooklm.google.com", "_blank");
+  safeInit("loadShortsData", loadShortsData);
+  safeInit("loadCompletedState", loadCompletedState);
+  safeInit("loadDownloadedState", loadDownloadedState);
+  safeInit("renderAllShortsCards", renderAllShortsCards);
+  safeInit("setupFilterAndSearch", setupFilterAndSearch);
+  safeInit("setupCardManagement", setupCardManagement);
+  safeInit("setupAutoSplit", setupAutoSplit);
+  safeInit("setupAutoBatchControls", setupAutoBatchControls);
+  safeInit("setupRenameDownloadControls", setupRenameDownloadControls);
+  safeInit("setupAiAutoControls", setupAiAutoControls);
+  safeInit("btn-open-notebooklm", () => {
+    document.getElementById("btn-open-notebooklm")?.addEventListener("click", () => {
+      window.open("https://notebooklm.google.com", "_blank");
+    });
   });
-  try { renderGlobalPicker(); } catch (e) { console.error(e); }
-  initBridgeHeartbeat();
-  initResumeState();
+  safeInit("renderGlobalPicker", renderGlobalPicker);
+  safeInit("initBridgeHeartbeat", initBridgeHeartbeat);
+  safeInit("initResumeState", initResumeState);
 });
 
 function loadShortsData() {
@@ -1641,7 +1644,6 @@ window.renameDownloadCurrentShort = async function (download) {
   const prompts = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt).slice(0, 3000) }));
   if (!prompts.length) { setManualRenameStatus("⚠️ Kisi bhi card mein prompt text nahi hai.", "error"); return; }
   const modeLabel = download === false ? "Sirf Rename" : "Rename + Download";
-  if (!confirm(`Khula hua Short ${modeLabel} karna hai?\n\nNotebookLM mein Short/Audio ka detail panel khula hona chahiye, aur extension usi browser mein active hona chahiye.\n\nOK dabao to shuru karein.`)) return;
   renameDownloadRunning = true;
   const btnDl = document.getElementById("btn-rename-download");
   const btnRo = document.getElementById("btn-rename-only");
