@@ -1,3 +1,25 @@
+v7.10.5 (30 Nov 2026) - Audio fix ko aur pakka karo + version hamesha dikhe (Rocky: "code thik kar diya karo accha sa"):
+  1. VERSION DIKHEGA: content.js load hote hi console mein "[NotebookLM Studio] content.js v7.10.5 loaded"
+     likhta hai (F12 console), aur dashboard ka "Live Extension • Ready" status ab version ke saath
+     dikhta hai ("Live Extension • Ready • v7.10.5") — NLM_CHECK_STATUS response mein version field
+     add kiya, app.js use dikhata hai. Ab kabhi ye confusion nahi hoga ki kaunsa version loaded hai
+     (30 Nov ko v7.10.3 aur v7.10.4 ka error text ek jaisa tha, isliye error dekh ke version pata
+     nahi chalta tha). NOTE: dashboard par version tab dikhega jab ye wala app.js deploy/load hoga
+     (GitHub Pages dashboard Rocky's repo se aata hai); extension ka version console mein turant dikhega.
+  2. HARDENING (content.js): (a) More button pehchanna aur mazboot — naam kahin se bhi na aaye (sirf
+     aria-labelledby ya SVG icon ho) to popup wala bina-text button hi More mana jata hai (isMoreButton
+     haspopup fallback). (b) Title button [data-testid='artifact-title'] se bhi pehchana jata hai, naam
+     mein duration ho ya na ho. (c) Studio container na mile to poora document scan hota hai
+     (listStudioArtifactsSync / findPlayerTitleInput / readActivePlayerTitle mein document fallback) —
+     Sources/Chat phir bhi excluded hain. (d) NLM_VERSION ek jagah rakha hai (content.js top).
+  3. Test: test-audio-prompt-7.10.3.js mein naye mushkil cases T12-T14 — total 31/31 pass (T1-T11 bhi
+     pass): T12 More button sirf haspopup (na aria-label, na title), T13 title bina duration ke
+     (sirf [data-testid]), T14 Studio container hi nahi (plain div). Purane tests v7.10.5 code par wahi
+     5 fail (7.10.0: 31/33, 7.10.1: 27/30) — Rocky's short-title scheme se, is fix se nahi aaye.
+  4. LIVE TEST 30 Nov 20:23 IST: Episode 38 par manual Rename + Download v7.10.4 loaded extension se
+     CHAL GAYA tha (title -> "Episode-38", download 3-dot menu se, phir revert karke original wapas).
+  5. FIREFOX_EXTENSION.zip + .xpi firefox/ se dobara banaye (7.10.5 content.js ke saath).
+
 v7.10.4 (30 Nov 2026) - Audio Rename + Download fix, LIVE DOM ke hisaab se (Rocky ka test: v7.10.3 load karke bhi wahi error aaya — "row ka menu nahi mila"):
   1. ROOT CAUSE (Rocky ke Chrome mein LIVE dekha, Samvidhan notebook, sirf dekhna — kuch badla nahi):
      Studio rows ka koi WRAPPER container hota hi NAHI — title button, Play aur More, teeno FLAT

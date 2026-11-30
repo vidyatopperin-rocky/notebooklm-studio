@@ -766,7 +766,7 @@ function checkBridgeHeartbeat() {
     .then((res) => {
       if (res && res.success) {
         dotEl.className = "pulse-dot active-green";
-        statusEl.textContent = "Live Extension • Ready";
+        statusEl.textContent = "Live Extension • Ready • v" + (res.version || "?");
       } else if (res && res.error && (res.error.toLowerCase().includes("not open") || res.error.toLowerCase().includes("notebooklm tab"))) {
         dotEl.className = "pulse-dot active-yellow";
         statusEl.textContent = "Open NotebookLM Tab";
@@ -1695,6 +1695,8 @@ let aiExistingRunId = 0;
 let aiExistingStopPending = false;
 
 function setupAiAutoControls() {
+  document.getElementById("btn-ai-auto-start")?.addEventListener("click", () => window.startAiAutoFlow());
+  document.getElementById("btn-ai-auto-stop")?.addEventListener("click", () => window.stopAiAutoFlow());
   document.getElementById("btn-ai-existing-start")?.addEventListener("click", () => window.startAiExistingFlow());
   const dlInp = document.getElementById("dl-folder-name");
   if (dlInp) {
@@ -1733,9 +1735,13 @@ function syncBatchActionButtons() {
   const startBtn = document.getElementById("btn-start-batch");
   const stopBtn = document.getElementById("btn-stop-batch");
   const exBtn = document.getElementById("btn-ai-existing-start");
+  const aiStartBtn = document.getElementById("btn-ai-auto-start");
+  const aiStopBtn = document.getElementById("btn-ai-auto-stop");
   if (startBtn) startBtn.disabled = active;
   if (exBtn) exBtn.disabled = active;
+  if (aiStartBtn) aiStartBtn.disabled = active;
   if (stopBtn) stopBtn.disabled = !active;
+  if (aiStopBtn) aiStopBtn.disabled = !active;
 }
 
 function renderAiAutoPanel() {

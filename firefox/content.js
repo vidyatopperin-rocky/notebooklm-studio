@@ -6,6 +6,10 @@
 //  If NotebookLM changes a label, edit the lists below (lowercase; English + Hindi fallbacks).
 //  Hindi / other-language wording is a best guess and has NOT been verified on the live site.
 // ============================================================================================
+// v7.10.5: version yahan ek jagah rakho — status response + console dono ise dikhate hain, taaki
+// kabhi ye confusion na ho ki kaunsa version loaded hai (30 Nov: v7.10.3 aur v7.10.4 ka error text
+// ek jaisa tha, isliye error dekh ke version pata nahi chalta tha).
+const NLM_VERSION = "7.10.5";
 const NLM_CONFIG = {
   words: {
     studio:        ["studio", "स्टूडियो"],
@@ -96,6 +100,8 @@ const NLM_CONFIG = {
   timing: { dialogWaitMs: 12 * 300, generateWaitMs: 20000, confirmMs: 10000 }
 };
 const _has = (text, list) => list.some((w) => text.includes(w));
+// v7.10.5: load hote hi version console mein likho — F12 console mein dikhega ki kaunsa version chal raha hai.
+try { console.info("[NotebookLM Studio] content.js v" + NLM_VERSION + " loaded"); } catch (e) {}
 
 // v5.0.0 - UI wording in other languages so the tiles are found when NotebookLM runs in a non-English UI.
 // ALL of these are translations written by Tab and NOT verified on the live site: if a card is not found, add the exact
@@ -192,8 +198,13 @@ const NLM_LANG_PACKS = {
     if (!el) return false;
     const lab = buttonLabel(el);
     const t = (el.innerText || el.textContent || "").trim().toLowerCase();
-    return lab === "more" || lab.indexOf("more option") >= 0 || lab.indexOf("more action") >= 0 ||
-      t === "more_vert" || t === "⋯" || t === "…" || t === "more";
+    if (lab === "more" || lab.indexOf("more option") >= 0 || lab.indexOf("more action") >= 0 ||
+      t === "more_vert" || t === "⋯" || t === "…" || t === "more") return true;
+    // v7.10.5: naam kahin se bhi na aaye (sirf aria-labelledby ya SVG icon ho) — popup wala
+    // bina-text button hi More hota hai (Share jaise buttons ke paas text hota hai).
+    const hp = (el.getAttribute("aria-haspopup") || "").trim().toLowerCase();
+    if ((hp === "menu" || hp === "true") && !lab && !t) return true;
+    return false;
   }
   // v7.10.4 LIVE: title button ka accessible naam poora hota hai — "Episode 77 - ... 14:24 ·
   // Deep dive · 174 sources · 2d ago". Duration se aage ka hissa meta hai, title nahi.
@@ -1855,7 +1866,8 @@ const NLM_LANG_PACKS = {
   // wali pehchan; Studio ke andar ke inputs mein se wahi hai jiski value kisi list title se milti
   // hai (ya ek hi aisa input ho). Sources search / Chat box kabhi mat lo.
   function findPlayerTitleInput() {
-    const studio = findStudioContainerPassive();
+    // v7.10.5: Studio container na mile to poora document dhoondho (Sources/Chat phir bhi excluded).
+    const studio = findStudioContainerPassive() || document;
     if (!studio) return null;
     const cands = [];
     for (const inp of studio.querySelectorAll("input, textarea, [contenteditable='true']")) {
@@ -2193,7 +2205,8 @@ const NLM_LANG_PACKS = {
   // (jo khud item-by-item chalata hai) dono isi ko use karte hain. opts.preReadPrompt mile to prompt
   // dobara padhne ke liye dialog nahi kholte; opts.moreBtn mile to Download usi row ke menu se lete hain.
   function readActivePlayerTitle() {
-    const studio = findStudioContainerPassive();
+    // v7.10.5: Studio container na mile to poora document dhoondho (Sources/Chat phir bhi excluded).
+    const studio = findStudioContainerPassive() || document;
     if (!studio) return "";
     // Pehle: docked player ka title textbox — uska title VALUE mein hota hai, text mein nahi.
     // (Audio ka player neeche dock hota hai; uska input "Artifact title" aria-label wala bhi ho
@@ -2420,7 +2433,7 @@ const NLM_LANG_PACKS = {
 
   function listStudioArtifactsSync() {
     const studio = findStudioContainer();
-    const scope = studio || findStudioContainerPassive();
+    const scope = studio || findStudioContainerPassive() || document.body;
     const items = [];
     if (!scope) return { items: items, excludedCustomize: 0 };
     const seenMore = new Set();
@@ -2471,8 +2484,10 @@ const NLM_LANG_PACKS = {
       }
       // Title button pehchano: uske naam/text mein duration + "·" + meta ho
       // (jaise "Episode 77 - ... 14:24 · Deep dive · 174 sources · 2d ago").
+      // v7.10.5: duration naam mein na bhi ho to [data-testid='artifact-title'] hi kaafi hai.
+      const hasTitleTestId = btn.querySelector ? btn.querySelector("[data-testid='artifact-title']") : null;
       const raw = (btn.getAttribute("aria-label") || btn.innerText || btn.textContent || "").trim();
-      if (raw.length > 10 && /\d{1,2}:\d{2}\s*[·|]/.test(raw) && !/^(play|pause|download|share|close|more)\b/i.test(raw)) {
+      if (hasTitleTestId || (raw.length > 10 && /\d{1,2}:\d{2}\s*[·|]/.test(raw) && !/^(play|pause|download|share|close|more)\b/i.test(raw))) {
         lastTitleBtn = btn;
       }
     }
@@ -3045,6 +3060,7 @@ const NLM_LANG_PACKS = {
           const quota = checkQuotaExhaustion(activeDialog);
           const status = {
             success: true,
+            version: NLM_VERSION,
             isGenerating: isGeneratingActive(),
             isBusy: isBusy,
             autoAiRunning: autoAiRunning,
