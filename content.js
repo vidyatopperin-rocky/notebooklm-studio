@@ -24,7 +24,7 @@ const NLM_CONFIG = {
     explainer:     ["structured", "explainer", "एक्सप्लेनर"],
     customTopic:   ["custom topic", "customised topic", "customized topic", "custom", "describe your own", "अपना विषय", "कस्टम"],
     generating:    ["generating", "creating", "जनरेट हो रहा", "बन रहा है"],
-    viewPrompt:     ["view prompt", "prompt and sources"],
+    viewPrompt:     ["view prompt", "view custom prompt", "prompt and sources", "custom prompt"],
     download:       ["download", "डाउनलोड"],
     // v7.10.0: AI Auto — Studio list rows + artifact detail navigation (labels verified live 27 Nov 2026
     // only for Video detail + Audio row menu; the row-open/back/pause selectors below are NOT verified
@@ -2035,24 +2035,67 @@ const NLM_LANG_PACKS = {
   // v7.10.0: core bina isBusy guard ke — manual renameDownloadFlow (guard ke saath) aur AI Auto pass
   // (jo khud item-by-item chalata hai) dono isi ko use karte hain. opts.preReadPrompt mile to prompt
   // dobara padhne ke liye dialog nahi kholte; opts.moreBtn mile to Download usi row ke menu se lete hain.
+  function readActivePlayerTitle() {
+    const studio = findStudioContainerPassive();
+    if (!studio) return "";
+    for (const el of studio.querySelectorAll("[data-testid='artifact-title'], [class*='player' i] [class*='title' i], [class*='audio' i] [class*='title' i], h2, h3")) {
+      if (!isVisible(el)) continue;
+      if (el.closest(".artifact-item-button, [role='listitem'], mat-list-item, [aria-label*='source' i], [class*='source' i]")) continue;
+      const t = (el.innerText || el.textContent || "").trim();
+      if (t && t.length < 150 && !/^(studio|audio overview|video overview|notes)$/i.test(t)) return t;
+    }
+    return "";
+  }
+  function findActiveAudioRow() {
+    const snap = listStudioArtifactsSync().items;
+    if (!snap.length) return null;
+    for (const it of snap) {
+      const r = it.rowEl;
+      if (!r || !r.isConnected) continue;
+      if (r.matches(".active, .selected, .playing, [aria-selected='true'], [aria-current='true']") ||
+          r.querySelector("[aria-selected='true'], [aria-pressed='true'], .playing, .active")) {
+        return it;
+      }
+      const hasPause = Array.from(r.querySelectorAll("button, [role='button'], mat-icon")).some((b) => {
+        if (!isVisible(b)) return false;
+        const a = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+        const t = (b.innerText || b.textContent || "").trim().toLowerCase();
+        return a === "pause" || t === "pause" || t === "graphic_eq" || t === "equalizer";
+      });
+      if (hasPause) return it;
+    }
+    const audios = snap.filter((it) => it.type === "audio");
+    if (audios.length === 1) return audios[0];
+    return null;
+  }
+
   async function renameDownloadCore(prompts, opts) {
     opts = opts || {};
     {
-      const oldTitle = readArtifactTitle();
+      let oldTitle = readArtifactTitle();
+      if (!oldTitle) oldTitle = readActivePlayerTitle();
       let effectiveType = opts.itemType || "";
       if (!effectiveType && oldTitle) {
         const hit = listStudioArtifactsSync().items.find((it) => it.title === oldTitle);
         if (hit && hit.type && hit.type !== "unknown") effectiveType = hit.type;
       }
+      let activeRow = null;
       if (!effectiveType) {
         const studio = findStudioContainerPassive();
         if (studio && Array.from(studio.querySelectorAll("button, [role='button']")).some((b) => isVisible(b) && /^(pause|play)$/i.test((b.getAttribute("aria-label") || b.innerText || "").trim()))) {
           effectiveType = "audio";
         }
       }
+      if (!opts.moreBtn && (effectiveType === "audio" || !oldTitle)) {
+        activeRow = findActiveAudioRow();
+        if (activeRow) {
+          if (!oldTitle) oldTitle = activeRow.title || "";
+          if (!effectiveType && activeRow.type && activeRow.type !== "unknown") effectiveType = activeRow.type;
+        }
+      }
       const initialMore = (opts.moreBtn && isVisible(opts.moreBtn))
         ? opts.moreBtn
-        : (findRowMoreButtonByTitles([oldTitle], effectiveType) || findDetailMoreButton());
+        : (findRowMoreButtonByTitles([oldTitle], effectiveType) || (activeRow && activeRow.moreBtn && isVisible(activeRow.moreBtn) ? activeRow.moreBtn : null) || findDetailMoreButton());
       const pr = opts.preReadPrompt
         ? { ok: true, prompt: opts.preReadPrompt }
         : await readPromptFromDetailForAudio({ moreBtn: initialMore, title: oldTitle, type: effectiveType });
@@ -2072,7 +2115,7 @@ const NLM_LANG_PACKS = {
         if (!renamed) {
           const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn))
             ? opts.moreBtn
-            : (findRowMoreButtonByTitles([oldTitle, newTitle], effectiveType) || findDetailMoreButton());
+            : (findRowMoreButtonByTitles([oldTitle, newTitle], effectiveType) || (initialMore && isVisible(initialMore) ? initialMore : null) || findDetailMoreButton());
           if (fallbackMore) {
             const viaMenu = await renameViaMoreMenu(fallbackMore, newTitle);
             if (viaMenu.ok) renamed = true;
