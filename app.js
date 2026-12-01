@@ -397,6 +397,52 @@ function markCardDownloaded(num, isDownloaded) {
   applyFilterAndSearch();
 }
 
+function resetAllProgressState(opts = {}) {
+  completedPoints.clear();
+  downloadedPoints.clear();
+  allShorts.forEach((s) => { s.doneOutputs = []; });
+  saveCompletedState();
+  saveDownloadedState();
+  const patch = { downloadedPoints: [], resumeFromPoint: null, inFlightPoint: null };
+  if (!aiAutoRunning) {
+    nlmState.aiAuto = null;
+    patch.aiAuto = null;
+  }
+  if (!aiExistingRunning) {
+    nlmState.aiExisting = null;
+    patch.aiExisting = null;
+  }
+  if (opts.clearResume) {
+    nlmState.status = "idle";
+    nlmState.resumeFromPoint = null;
+    nlmState.inFlightPoint = null;
+    patch.status = "idle";
+  }
+  persistState(patch);
+  renderAiAutoPanel();
+  renderAiExistingPanel();
+  if (typeof renderResumeBanner === "function") renderResumeBanner();
+}
+
+function clearProgressForRemovedCards(removedCards) {
+  const removedNums = new Set((removedCards || []).map((s) => Number(s.number)).filter((n) => !isNaN(n)));
+  if (!removedNums.size) return;
+  let aiDirty = false;
+  removedNums.forEach((n) => {
+    completedPoints.delete(n);
+    downloadedPoints.delete(n);
+    if (clearDownloadFlagInAiItems(n)) aiDirty = true;
+  });
+  saveCompletedState();
+  saveDownloadedState();
+  const patch = { downloadedPoints: Array.from(downloadedPoints) };
+  if (aiDirty) {
+    patch.aiAuto = nlmState.aiAuto;
+    patch.aiExisting = nlmState.aiExisting;
+  }
+  persistState(patch);
+}
+
 function syncDownloadedFromAiItems(items) {
   if (!Array.isArray(items) || !items.length) return;
   let changed = false;
@@ -407,7 +453,9 @@ function syncDownloadedFromAiItems(items) {
       (typeof e.downloadLocation === "string" && e.downloadLocation.trim().length > 0);
     if (didDownload) {
       const n = Number(e.number);
-      if (!isNaN(n) && allShorts.some((s) => s.number === n) && !downloadedPoints.has(n)) {
+      const itemType = e.type && e.type !== "unknown" ? String(e.type).toLowerCase() : "";
+      const matchesCard = !isNaN(n) && allShorts.some((s) => s.number === n && (!itemType || typeOf(s) === itemType));
+      if (matchesCard && !downloadedPoints.has(n)) {
         downloadedPoints.add(n);
         changed = true;
         const card = document.getElementById(`short-card-${n}`);
@@ -529,12 +577,10 @@ window.deleteSingleCard = function (num) {
   const title = item ? `"${item.title}"` : `Point ${num}`;
 
   if (confirm(`Kya aap Point ${num} (${title}) ko delete karna chahte hain?`)) {
+    const removed = allShorts.filter((s) => s.number === num);
     allShorts = allShorts.filter((s) => s.number !== num);
-    completedPoints.delete(num);
-    downloadedPoints.delete(num);
+    clearProgressForRemovedCards(removed);
     saveShortsData();
-    saveCompletedState();
-    saveDownloadedState();
     renderAllShortsCards();
     updateGlobalStatus(`Point ${num} delete kar diya gaya hai.`, "ready");
   }
@@ -547,11 +593,8 @@ window.clearAllCards = function () {
   }
   if (confirm("⚠️ KYA AAP SACH MEIN SAARI CARDS DELETE KARNA CHAHTE HAIN?\n\nSabhi prompts hat jayenge aur grid bilkul khali ho jayegi.")) {
     allShorts = [];
-    completedPoints.clear();
-    downloadedPoints.clear();
     saveShortsData();
-    saveCompletedState();
-    saveDownloadedState();
+    resetAllProgressState({ clearResume: true });
     renderAllShortsCards();
     updateGlobalStatus("🗑️ Saari cards delete kar di gayi hain. Grid khali hai.", "ready");
   }
@@ -729,8 +772,10 @@ function importPromptsFromJson(file) {
       const data = JSON.parse(e.target.result);
       if (Array.isArray(data)) {
         allShorts = data;
+        resetAllProgressState({ clearResume: true });
       } else if (data && Array.isArray(data.shorts)) {
         allShorts = data.shorts;
+        resetAllProgressState({ clearResume: true });
         if (Array.isArray(data.completedPoints)) {
           completedPoints = new Set(data.completedPoints);
           saveCompletedState();
@@ -738,6 +783,7 @@ function importPromptsFromJson(file) {
         if (Array.isArray(data.downloadedPoints)) {
           downloadedPoints = new Set(data.downloadedPoints);
           saveDownloadedState();
+          persistState({ downloadedPoints: Array.from(downloadedPoints) });
         }
       } else {
         alert("⚠️ Invalid backup JSON file! Isme prompts nahi mile.");
@@ -925,18 +971,8 @@ function setupFilterAndSearch() {
 
   document.getElementById("btn-reset-progress")?.addEventListener("click", () => {
     if (confirm("Kya aap saare completed aur downloaded ticks reset karna chahte hain?")) {
-      completedPoints.clear();
-      downloadedPoints.clear();
-      allShorts.forEach((s) => { s.doneOutputs = []; });
       saveShortsData();
-      saveCompletedState();
-      saveDownloadedState();
-      const patch = { downloadedPoints: [] };
-      if (!aiAutoRunning) patch.aiAuto = null;
-      if (!aiExistingRunning) patch.aiExisting = null;
-      persistState(patch);
-      renderAiAutoPanel();
-      renderAiExistingPanel();
+      resetAllProgressState();
       renderAllShortsCards();
     }
   });
@@ -1163,13 +1199,12 @@ async function performAISplit() {
     });
 
     if (importMode === "replace-type" && chosen !== "auto") {
+      const removed = allShorts.filter((s) => typeOf(s) === chosen);
       allShorts = allShorts.filter((s) => typeOf(s) !== chosen);
+      clearProgressForRemovedCards(removed);
     } else if (importMode === "replace") {
       allShorts = [];
-      completedPoints.clear();
-      downloadedPoints.clear();
-      saveCompletedState();
-      saveDownloadedState();
+      resetAllProgressState({ clearResume: true });
     }
 
     assignSplitNumbers(parsed);
@@ -1265,13 +1300,13 @@ function setupAutoSplit() {
       p.type = chosen === "auto" ? classifyPrompt((p.title || "") + " " + (p.prompt || "")) : chosen;
       if (chosen !== "auto") { p.opts = Object.assign({}, pasteOpts); if (chosen === "reports") { delete p.opts.Type; p.report = pasteOpts.Type; } }
     });
-    if (importMode === "replace-type" && chosen !== "auto") allShorts = allShorts.filter((s) => typeOf(s) !== chosen);
-    else if (importMode === "replace") {
+    if (importMode === "replace-type" && chosen !== "auto") {
+      const removed = allShorts.filter((s) => typeOf(s) === chosen);
+      allShorts = allShorts.filter((s) => typeOf(s) !== chosen);
+      clearProgressForRemovedCards(removed);
+    } else if (importMode === "replace") {
       allShorts = [];
-      completedPoints.clear();
-      downloadedPoints.clear();
-      saveCompletedState();
-      saveDownloadedState();
+      resetAllProgressState({ clearResume: true });
     }
     assignSplitNumbers(parsed);
     allShorts = allShorts.concat(parsed);
