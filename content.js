@@ -2181,13 +2181,12 @@ const NLM_LANG_PACKS = {
     return String(match.title || "").trim();
   }
 
-  function sendPrepareDownloadMessage(folder, filename) {
+  function sendDownloadBgMessage(payload) {
     return new Promise((resolve) => {
       try {
         const isFx = typeof browser !== "undefined" && browser.runtime && browser.runtime.sendMessage;
         const rt = isFx ? browser.runtime : (typeof chrome !== "undefined" && chrome.runtime ? chrome.runtime : null);
         if (!rt || !rt.sendMessage) return resolve(false);
-        const payload = { action: "nlmDownload.prepare", folder: folder || "", filename: filename || "" };
         if (isFx) {
           Promise.resolve(rt.sendMessage(payload)).then(() => resolve(true)).catch(() => resolve(false));
         } else {
@@ -2199,6 +2198,12 @@ const NLM_LANG_PACKS = {
         }
       } catch (e) { resolve(false); }
     });
+  }
+  function sendPrepareDownloadMessage(folder, filename, preferLatestFolder) {
+    return sendDownloadBgMessage({ action: "nlmDownload.prepare", folder: folder || "", filename: filename || "", preferLatestFolder: !!preferLatestFolder });
+  }
+  function sendClearPendingDownloadMessage() {
+    return sendDownloadBgMessage({ action: "nlmDownload.clearPending" });
   }
 
   // v7.10.0: core bina isBusy guard ke — manual renameDownloadFlow (guard ke saath) aur AI Auto pass
@@ -2340,10 +2345,13 @@ const NLM_LANG_PACKS = {
       }
       let dl = null;
       if (opts.download !== false) {
-        await sendPrepareDownloadMessage(opts.downloadFolder || "", newTitle);
+        await sendPrepareDownloadMessage(opts.downloadFolder || "", newTitle, !!opts.preferLatestFolder);
         await pause(200);
         dl = await clickDownloadButton(opts.moreBtn || initialMore || null, effectiveType, [newTitle, oldTitle]);
-        if (!dl || !dl.ok) return { success: false, error: (dl && dl.error) || "Download button click nahi ho saka.", data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
+        if (!dl || !dl.ok) {
+          await sendClearPendingDownloadMessage();
+          return { success: false, error: (dl && dl.error) || "Download button click nahi ho saka.", data: { oldTitle, newTitle, matchedNumber: match.number, renamed } };
+        }
         await pause(2000);
       }
       return { success: true, action: "rename_download", message: `Rename + Download ho gaya: "${oldTitle}" -> "${newTitle}"${dl && dl.ok ? ` (Download: ${dl.location}).` : " (sirf rename)."}`, data: { oldTitle, newTitle, matchedNumber: match.number, renamed, downloadLocation: (dl && dl.ok) ? dl.location : null } };
@@ -2875,7 +2883,7 @@ const NLM_LANG_PACKS = {
           return { outcome: "stopped" };
         }
         if (cls.matchedNumber !== undefined && cls.matchedNumber !== null) doneNumbers.add(cls.matchedNumber);
-        const core = await renameDownloadCore(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", itemType: item.type, preReadPrompt: pr.prompt, moreBtn: item.moreBtn || null });
+        const core = await renameDownloadCore(sent, { download: opts.download !== false, downloadFolder: opts.downloadFolder || "", preferLatestFolder: true, itemType: item.type, preReadPrompt: pr.prompt, moreBtn: item.moreBtn || null });
         if (core.success) {
           state.counts.renamed++;
           if (core.data && core.data.downloadLocation) state.counts.downloaded++;

@@ -47,6 +47,7 @@ const STATE_TYPES = {
   NLM_ALARM_SET: "nlmAlarm.set",
   NLM_ALARM_CLEAR: "nlmAlarm.clear",
   NLM_DOWNLOAD_PREPARE: "nlmDownload.prepare",
+  NLM_DOWNLOAD_SET_FOLDER: "nlmDownload.setFolder",
   NLM_DOWNLOAD_PICK_FOLDER: "nlmDownload.pickFolder"
 };
 

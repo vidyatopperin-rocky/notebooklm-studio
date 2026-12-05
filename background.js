@@ -226,30 +226,53 @@ function startKeepAlive() {
 const STATE_KEY = "nlm_state";
 const BACKUP_KEY = "nlm_backup";
 const MOVE_QUEUE_KEY = "nlm_pending_moves";
+const PENDING_DOWNLOADS_KEY = "nlm_pending_downloads";
+const ACTIVE_FOLDER_KEY = "nlm_active_dl_folder";
 const ALARM_NAME = "nlm-resume";
-const PENDING_DOWNLOAD_TTL_MS = 60000;
+const PENDING_DOWNLOAD_TTL_MS = 180000;
 let stateQueue = Promise.resolve();
 let moveQueue = Promise.resolve();
+let pendingDlQueue = Promise.resolve();
 const pendingDownloads = [];
 const requeuedDownloadUrls = new Set();
 const pendingFullMoveIds = new Map();
+const WIN_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
 function sanitizePathSegment(str) {
-  return String(str || "")
+  let s = String(str || "")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
     .replace(/\s+/g, " ")
+    .trim()
     .replace(/^\.+|\.+$/g, "")
     .trim()
     .slice(0, 80);
+  if (WIN_RESERVED_RE.test(s)) s = `${s}_`;
+  return s;
+}
+
+function sanitizeRelativeFolder(str) {
+  const parts = String(str || "").split(/[/\\]+/);
+  const clean = [];
+  for (const raw of parts) {
+    const t = raw.trim();
+    if (!t || t === "." || t === "..") continue;
+    const seg = sanitizePathSegment(t);
+    if (seg) clean.push(seg);
+  }
+  return clean.join("/");
 }
 
 function sanitizeFileName(str) {
-  return String(str || "NotebookLM_Output")
+  let s = String(str || "NotebookLM_Output")
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
     .replace(/\s+/g, " ")
+    .trim()
     .replace(/^\.+|\.+$/g, "")
     .trim()
-    .slice(0, 120) || "NotebookLM_Output";
+    .slice(0, 120);
+  if (!s) return "NotebookLM_Output";
+  if (WIN_RESERVED_RE.test(s)) s = `${s}_`;
+  return s;
 }
 
 function inferExtension(item) {
@@ -268,20 +291,55 @@ function inferExtension(item) {
   return "";
 }
 
-function pruneExpiredDownloads() {
+function pruneExpiredDownloads(list) {
+  const arr = list || pendingDownloads;
   const now = Date.now();
-  while (pendingDownloads.length > 0 && (now - pendingDownloads[0].setAt >= PENDING_DOWNLOAD_TTL_MS)) {
-    pendingDownloads.shift();
+  while (arr.length > 0 && (now - arr[0].setAt >= PENDING_DOWNLOAD_TTL_MS)) {
+    arr.shift();
   }
+}
+
+function persistPendingDownloadsSnapshot() {
+  const snapshot = pendingDownloads.slice(-20);
+  pendingDlQueue = pendingDlQueue.then(() => storageSetRaw({ [PENDING_DOWNLOADS_KEY]: snapshot })).catch(() => {});
+  return pendingDlQueue;
+}
+
+async function consumeNextPendingDownload() {
+  pruneExpiredDownloads(pendingDownloads);
+  if (pendingDownloads.length > 0) {
+    const pd = pendingDownloads.shift();
+    persistPendingDownloadsSnapshot();
+    return pd;
+  }
+  const stored = await storageGetRaw([PENDING_DOWNLOADS_KEY]);
+  const arr = (stored.data && Array.isArray(stored.data[PENDING_DOWNLOADS_KEY]))
+    ? stored.data[PENDING_DOWNLOADS_KEY].slice()
+    : [];
+  pruneExpiredDownloads(arr);
+  if (arr.length === 0) return null;
+  const pd = arr.shift();
+  await storageSetRaw({ [PENDING_DOWNLOADS_KEY]: arr }).catch(() => {});
+  return pd;
 }
 
 function isNotebookLMDownload(item) {
   if (!item) return false;
   const url = (item.url ? String(item.url) : "").toLowerCase();
+  const finalUrl = (item.finalUrl ? String(item.finalUrl) : "").toLowerCase();
   const ref = (item.referrer ? String(item.referrer) : "").toLowerCase();
-  if (url.startsWith("blob:https://notebooklm.google") || url.startsWith("blob:https://notebook.google")) return true;
-  if (ref.includes("notebooklm.google") || ref.includes("notebook.google")) return true;
-  if (url.includes("notebooklm.google") || url.includes("notebook.google") || url.includes("googleusercontent.com")) return true;
+  const urls = [url, finalUrl].filter(Boolean);
+  for (const u of urls) {
+    if (u.startsWith("blob:https://notebooklm.google") || u.startsWith("blob:https://notebook.google")) return true;
+    if (/^blob:https:\/\/[^/]*\.google(?:\.[a-z.]+)?\//.test(u)) return true;
+    if (u.includes("notebooklm.google") || u.includes("notebook.google") ||
+        u.includes("googleusercontent.com") || u.includes("googleapis.com") ||
+        u.includes("gvt1.com") || u.includes("ggpht.com")) {
+      return true;
+    }
+  }
+  if (ref.includes("notebooklm.google") || ref.includes("notebook.google") || /\.google(?:\.[a-z.]+)?\//.test(ref)) return true;
+  if (url.startsWith("data:")) return true;
   return false;
 }
 
@@ -365,34 +423,62 @@ function popPendingMove(downloadId) {
   return moveQueue.then(() => resolvedDest);
 }
 
+function applySuggestedFilename(dl, item, pd, suggest) {
+  if (pd.fullPath && item.id != null) savePendingMove(item.id, pd.fullPath);
+  const ext = inferExtension(item);
+  const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
+  try {
+    suggest({ filename: target, conflictAction: "uniquify" });
+    return;
+  } catch (e) {}
+  try {
+    suggest({ filename: `${pd.filename}${ext}`, conflictAction: "uniquify" });
+    return;
+  } catch (e) {}
+  try { suggest(); } catch (e) {}
+}
+
 try {
   const dl = extApi && extApi.downloads;
   if (dl && dl.onDeterminingFilename) {
     dl.onDeterminingFilename.addListener((item, suggest) => {
-      pruneExpiredDownloads();
-      if (pendingDownloads.length > 0 && isNotebookLMDownload(item)) {
-        const pd = pendingDownloads.shift();
-        if (pd.fullPath && item.id != null) savePendingMove(item.id, pd.fullPath);
-        const ext = inferExtension(item);
-        const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
-        try {
-          suggest({ filename: target, conflictAction: "uniquify" });
+      pruneExpiredDownloads(pendingDownloads);
+      if (pendingDownloads.length > 0) {
+        if (isNotebookLMDownload(item)) {
+          const pd = pendingDownloads.shift();
+          persistPendingDownloadsSnapshot();
+          applySuggestedFilename(dl, item, pd, suggest);
           return;
-        } catch (e) {}
+        }
+        try { suggest(); } catch (e) {}
+        return;
       }
-      try { suggest(); } catch (e) {}
+      if (!isNotebookLMDownload(item)) {
+        try { suggest(); } catch (e) {}
+        return;
+      }
+      // Service worker may have restarted after nlmDownload.prepare: check persisted queue asynchronously.
+      consumeNextPendingDownload().then((pd) => {
+        if (pd) {
+          applySuggestedFilename(dl, item, pd, suggest);
+        } else {
+          try { suggest(); } catch (e) {}
+        }
+      }).catch(() => {
+        try { suggest(); } catch (e) {}
+      });
+      return true;
     });
   } else if (dl && dl.onCreated) {
     dl.onCreated.addListener(async (item) => {
-      pruneExpiredDownloads();
-      if (pendingDownloads.length === 0) return;
       if (!item || !item.url || item.url.startsWith("blob:")) return;
       if (requeuedDownloadUrls.has(item.url)) {
         requeuedDownloadUrls.delete(item.url);
         return;
       }
       if (!isNotebookLMDownload(item)) return;
-      const pd = pendingDownloads.shift();
+      const pd = await consumeNextPendingDownload();
+      if (!pd) return;
       const ext = inferExtension(item);
       const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
       try {
@@ -556,14 +642,39 @@ async function handleStateAction(message) {
       await patchState({ resumeAlarmAt: null });
       return { success: true };
     }
-    if (message.action === "nlmDownload.prepare") {
+    if (message.action === "nlmDownload.setFolder") {
       const rawFolder = String(message.folder || "").trim();
+      await storageSetRaw({ [ACTIVE_FOLDER_KEY]: { folder: rawFolder, updatedAt: Date.now() } });
+      return { success: true, folder: rawFolder };
+    }
+    if (message.action === "nlmDownload.clearPending") {
+      pendingDownloads.length = 0;
+      await storageSetRaw({ [PENDING_DOWNLOADS_KEY]: [] });
+      return { success: true };
+    }
+    if (message.action === "nlmDownload.prepare") {
+      let rawFolder = String(message.folder || "").trim();
+      if (message.preferLatestFolder || !rawFolder) {
+        const stored = await storageGetRaw([ACTIVE_FOLDER_KEY, STATE_KEY]);
+        const active = stored.data && stored.data[ACTIVE_FOLDER_KEY];
+        if (active && typeof active.folder === "string") {
+          rawFolder = active.folder.trim();
+        } else {
+          const st = stored.data && stored.data[STATE_KEY];
+          const savedFolder = st && st.settings && typeof st.settings.downloadFolder === "string" ? st.settings.downloadFolder.trim() : "";
+          if (savedFolder) rawFolder = savedFolder;
+        }
+      }
+      if (/^[a-zA-Z]:[\\/]/.test(rawFolder) && rawFolder.length > 3) {
+        rawFolder = rawFolder.replace(/[\\/]+$/, "");
+      }
       const isFullWinPath = /^[a-zA-Z]:[\\/]/.test(rawFolder);
-      const folder = isFullWinPath ? "NotebookLM_MoveQueue" : sanitizePathSegment(rawFolder);
+      const folder = isFullWinPath ? "NotebookLM_MoveQueue" : (sanitizeRelativeFolder(rawFolder) || "NotebookLM_Outputs");
       const filename = sanitizeFileName(message.filename || "NotebookLM_Output");
-      pruneExpiredDownloads();
+      pruneExpiredDownloads(pendingDownloads);
       const entry = { folder, filename, fullPath: isFullWinPath ? rawFolder : "", setAt: Date.now() };
       pendingDownloads.push(entry);
+      await persistPendingDownloadsSnapshot();
       return { success: true, folder, filename, fullPath: entry.fullPath };
     }
     if (message.action === "nlmDownload.pickFolder") {

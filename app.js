@@ -1647,12 +1647,47 @@ function sendToBridge(payload, timeoutMs = 35000) {
 }
 
 
+let dlFolderSyncTimer = null;
 function getDownloadFolderName() {
   const inp = document.getElementById("dl-folder-name");
-  const raw = ((inp ? inp.value : localStorage.getItem("nlm_download_folder")) || "").trim();
+  const savedSetting = (nlmState && nlmState.settings && typeof nlmState.settings.downloadFolder === "string") ? nlmState.settings.downloadFolder : "";
+  const raw = ((inp ? inp.value : (localStorage.getItem("nlm_download_folder") ?? savedSetting)) || "").trim();
   if (!raw) return "NotebookLM_Outputs";
-  if (/^[a-zA-Z]:[\\/]/.test(raw)) return raw;
-  return raw.replace(/[<>:"/\\|?*\x00-\x1F]/g, "_").replace(/\s+/g, " ").trim() || "NotebookLM_Outputs";
+  if (/^[a-zA-Z]:[\\/]/.test(raw)) {
+    return raw.length > 3 ? raw.replace(/[\\/]+$/, "") : raw;
+  }
+  const clean = raw.split(/[/\\]+/)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== "." && seg !== "..")
+    .map((seg) => seg.replace(/[<>:"|?*\x00-\x1F]/g, "_").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").trim())
+    .filter(Boolean)
+    .join("/");
+  return clean || "NotebookLM_Outputs";
+}
+function syncDownloadFolderNow(rawVal) {
+  const val = String(rawVal == null ? "" : rawVal).trim();
+  try { localStorage.setItem("nlm_download_folder", val); } catch (e) {}
+  if (nlmState && nlmState.settings) {
+    nlmState.settings = Object.assign({}, nlmState.settings, { downloadFolder: val });
+    persistState({ settings: nlmState.settings });
+  }
+  sendToBridge({ type: "NLM_DOWNLOAD_SET_FOLDER", folder: getDownloadFolderName() }, 3000).catch(() => {});
+}
+function scheduleDownloadFolderSync(rawVal) {
+  try { localStorage.setItem("nlm_download_folder", String(rawVal == null ? "" : rawVal)); } catch (e) {}
+  if (dlFolderSyncTimer) clearTimeout(dlFolderSyncTimer);
+  dlFolderSyncTimer = setTimeout(() => {
+    dlFolderSyncTimer = null;
+    syncDownloadFolderNow(rawVal);
+  }, 150);
+}
+function flushDownloadFolderSync() {
+  if (dlFolderSyncTimer) {
+    clearTimeout(dlFolderSyncTimer);
+    dlFolderSyncTimer = null;
+    const inp = document.getElementById("dl-folder-name");
+    syncDownloadFolderNow(inp ? inp.value : (localStorage.getItem("nlm_download_folder") || ""));
+  }
 }
 function updateDownloadFolderPreview() {
   const prev = document.getElementById("dl-folder-preview");
@@ -1686,6 +1721,7 @@ window.renameDownloadCurrentShort = async function (download) {
   if (btnRo) btnRo.disabled = true;
   setManualRenameStatus(`🏷️ Khule item ka prompt padh rahe hain (${prompts.length} prompts se match)...`, "ready");
   try {
+    flushDownloadFolderSync();
     const res = await sendToBridge({ type: "NLM_COMMAND", mode: download === false ? "rename_only" : "rename_download", prompts: prompts, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
     if (res && (res.success || res.ok)) {
       const d = res.data || {};
@@ -1735,10 +1771,16 @@ function setupAiAutoControls() {
   document.getElementById("btn-ai-existing-start")?.addEventListener("click", () => window.startAiExistingFlow());
   const dlInp = document.getElementById("dl-folder-name");
   if (dlInp) {
-    dlInp.value = localStorage.getItem("nlm_download_folder") || "";
+    const storedFolder = localStorage.getItem("nlm_download_folder");
+    dlInp.value = storedFolder !== null ? storedFolder : ((nlmState.settings && nlmState.settings.downloadFolder) || "");
     updateDownloadFolderPreview();
     dlInp.addEventListener("input", () => {
-      try { localStorage.setItem("nlm_download_folder", dlInp.value); } catch (e) {}
+      scheduleDownloadFolderSync(dlInp.value);
+      updateDownloadFolderPreview();
+    });
+    dlInp.addEventListener("change", () => {
+      if (dlFolderSyncTimer) { clearTimeout(dlFolderSyncTimer); dlFolderSyncTimer = null; }
+      syncDownloadFolderNow(dlInp.value);
       updateDownloadFolderPreview();
     });
   }
@@ -1750,7 +1792,8 @@ function setupAiAutoControls() {
       if (res && res.success) {
         if (res.path && dlInp) {
           dlInp.value = res.path;
-          try { localStorage.setItem("nlm_download_folder", res.path); } catch (e) {}
+          if (dlFolderSyncTimer) { clearTimeout(dlFolderSyncTimer); dlFolderSyncTimer = null; }
+          syncDownloadFolderNow(res.path);
           updateDownloadFolderPreview();
           updateGlobalStatus(`📁 Download Folder chuna gaya: ${res.path}`, "success");
         }
@@ -2021,6 +2064,7 @@ window.startAiExistingFlow = async function () {
   updateGlobalStatus("🤖 Bane hue items ka rename + download chal raha hai...", "ready");
   addLog("🤖 Bane hue items: " + items.length + " prompts se match kar rahe hain — kuch bheja nahi jayega.", "ready");
   startAiExistingPolling();
+  flushDownloadFolderSync();
   const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_existing", prompts: items, download: true, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
   const okStart = !!(res && (res.success || res.ok));
   if (!okStart) {
@@ -2089,6 +2133,7 @@ window.startAiAutoFlow = async function (opts) {
     persistState({ aiAuto: prev });
     renderAiAutoPanel();
     startAiAutoPolling();
+    flushDownloadFolderSync();
     const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai", prompts: items, batchStart: prev.batchStart, batchEnd: prev.batchEnd, sentNumbers: prev.sentNumbers.slice(), download: true, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
     const okStart = !!(res && (res.success || res.ok));
     if (!okStart) {
@@ -2154,6 +2199,7 @@ window.startAiAutoFlow = async function (opts) {
   renderAiAutoPanel();
   addLog("⏳ Batch bheja ja chuka (P" + nlmState.aiAuto.batchStart + "–P" + nlmState.aiAuto.batchEnd + ") — ab ~30 min wait + auto rename/download shuru...", "ready");
   startAiAutoPolling();
+  flushDownloadFolderSync();
   const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai", prompts: sentItems, batchStart: nlmState.aiAuto.batchStart, batchEnd: nlmState.aiAuto.batchEnd, sentNumbers: sentNumbers.slice(), download: true, downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
   const okStart = !!(res && (res.success || res.ok));
   if (!okStart) {
@@ -2961,6 +3007,15 @@ async function initResumeState() {
   setChk("opt-auto-resume", set.autoResume);
   setChk("opt-wait-finish", set.waitFinish);
   setChk("opt-auto-rename-download", set.autoRenameDownload);
+  const dlInpEl = document.getElementById("dl-folder-name");
+  if (dlInpEl) {
+    if (!dlInpEl.value && typeof set.downloadFolder === "string" && set.downloadFolder.trim()) {
+      dlInpEl.value = set.downloadFolder;
+      try { localStorage.setItem("nlm_download_folder", set.downloadFolder); } catch (e) {}
+      updateDownloadFolderPreview();
+    }
+    sendToBridge({ type: "NLM_DOWNLOAD_SET_FOLDER", folder: getDownloadFolderName() }, 3000).catch(() => {});
+  }
 
   renderLog();
   renderResumeBanner();
