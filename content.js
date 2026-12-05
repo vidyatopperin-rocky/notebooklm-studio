@@ -9,7 +9,7 @@
 // v7.10.5: version yahan ek jagah rakho — status response + console dono ise dikhate hain, taaki
 // kabhi ye confusion na ho ki kaunsa version loaded hai (30 Nov: v7.10.3 aur v7.10.4 ka error text
 // ek jaisa tha, isliye error dekh ke version pata nahi chalta tha).
-const NLM_VERSION = "7.10.5";
+const NLM_VERSION = "7.10.6";
 const NLM_CONFIG = {
   words: {
     studio:        ["studio", "स्टूडियो"],
@@ -3063,6 +3063,21 @@ const NLM_LANG_PACKS = {
     const runtimeApi = isFx ? browser : chrome;
     if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
       runtimeApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+        if (msg && msg.type === "NLM_FETCH_BLOB" && msg.url) {
+          const runFetch = async () => {
+            try {
+              const resp = await fetch(msg.url);
+              const blob = await resp.blob();
+              const buf = await blob.arrayBuffer();
+              return { ok: true, mime: blob.type || "", buffer: buf };
+            } catch (e) {
+              return { ok: false, error: (e && e.message) || String(e) };
+            }
+          };
+          if (isFx) return runFetch();
+          runFetch().then((r) => { try { sendResponse(r); } catch (e) {} });
+          return true;
+        }
         if (msg && msg.type === "NLM_CHECK_STATUS") {
           const activeDialog = getActiveVideoDialog() || getActiveDialog();
           const quota = checkQuotaExhaustion(activeDialog);

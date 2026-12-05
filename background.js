@@ -486,16 +486,47 @@ try {
         relFolder: pd.fullPath ? "" : (pd.folder || "NotebookLM_Outputs"),
         newName: pd.filename || ""
       };
-      if (item.url.startsWith("blob:") || item.url.startsWith("data:")) {
-        if (item.id != null) await savePendingMove(item.id, moveSpec);
-        return;
-      }
-      const ping = await fetchLocalServer("/api/ping", { method: "GET" }, 500);
+      const ping = await fetchLocalServer("/api/ping", { method: "GET" }, 350);
       if (ping.ok && item.id != null) {
         await savePendingMove(item.id, moveSpec);
+        patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download queued for move -> ${moveSpec.destDir || ("Downloads/" + moveSpec.relFolder)}/${pd.filename}` }]).catch(() => {});
         return;
       }
-      const ext = inferExtension(item);
+      if (item.url.startsWith("blob:") || item.url.startsWith("data:")) {
+        try {
+          const nlmTab = await findNotebookLMTab();
+          if (nlmTab && nlmTab.id != null) {
+            const fetched = await sendTabMessage(nlmTab.id, { type: "NLM_FETCH_BLOB", url: item.url });
+            if (fetched && fetched.ok && fetched.buffer) {
+              const blob = new Blob([fetched.buffer], { type: fetched.mime || item.mime || "application/octet-stream" });
+              const objUrl = URL.createObjectURL(blob);
+              const ext = inferExtension({ filename: item.filename, mime: fetched.mime || item.mime });
+              const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
+              requeuedDownloadUrls.add(objUrl);
+              setTimeout(() => {
+                requeuedDownloadUrls.delete(objUrl);
+                try { URL.revokeObjectURL(objUrl); } catch (e) {}
+              }, 60000);
+              await dl.cancel(item.id);
+              try { await dl.erase({ id: item.id }); } catch (e) {}
+              const newId = await dl.download({ url: objUrl, filename: target, conflictAction: "uniquify" });
+              if (pd.fullPath && newId != null) await savePendingMove(newId, pd.fullPath);
+              patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download saved -> Downloads/${target}` }]).catch(() => {});
+              return;
+            }
+          }
+        } catch (e) {
+          patchState(null, [{ t: new Date().toISOString(), level: "warn", text: `⚠️ Blob folder routing failed (${(e && e.message) || e}); file may save to Downloads/.` }]).catch(() => {});
+        }
+        return;
+      }
+      let enrichedItem = item;
+      if (!inferExtension(item) && item.id != null) {
+        await sleepMs(150);
+        const found = await downloadsSearch({ id: item.id });
+        if (found && found[0]) enrichedItem = found[0];
+      }
+      const ext = inferExtension(enrichedItem);
       const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
       try {
         requeuedDownloadUrls.add(item.url);
@@ -504,8 +535,10 @@ try {
         try { await dl.erase({ id: item.id }); } catch (e) {}
         const newId = await dl.download({ url: item.url, filename: target, conflictAction: "uniquify" });
         if (pd.fullPath && newId != null) await savePendingMove(newId, pd.fullPath);
+        patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download saved -> Downloads/${target}` }]).catch(() => {});
       } catch (e) {
         requeuedDownloadUrls.delete(item.url);
+        patchState(null, [{ t: new Date().toISOString(), level: "warn", text: `⚠️ Folder download error: ${(e && e.message) || e}` }]).catch(() => {});
       }
     });
   }
