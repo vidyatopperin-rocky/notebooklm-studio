@@ -384,16 +384,18 @@ async function fetchLocalServer(path, options, timeoutMs) {
   return { reached: false, ok: false, error: "Local server (server.py) not reachable on ports 8000-8009" };
 }
 
-function savePendingMove(downloadId, destDir) {
-  if (downloadId == null || !destDir) return Promise.resolve();
+function savePendingMove(downloadId, moveSpec) {
+  if (downloadId == null || !moveSpec) return Promise.resolve();
+  const spec = typeof moveSpec === "string" ? { destDir: moveSpec } : Object.assign({}, moveSpec);
+  if (!spec.destDir && !spec.relFolder) return Promise.resolve();
   const key = String(downloadId);
-  pendingFullMoveIds.set(downloadId, destDir);
+  pendingFullMoveIds.set(downloadId, spec);
   moveQueue = moveQueue.then(async () => {
     const stored = await storageGetRaw([MOVE_QUEUE_KEY]);
     const map = (stored.data && stored.data[MOVE_QUEUE_KEY] && typeof stored.data[MOVE_QUEUE_KEY] === "object")
       ? Object.assign({}, stored.data[MOVE_QUEUE_KEY])
       : {};
-    map[key] = { destDir, setAt: Date.now() };
+    map[key] = Object.assign({}, spec, { setAt: Date.now() });
     // Prune stale entries older than 24h
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     for (const k of Object.keys(map)) {
@@ -405,22 +407,22 @@ function savePendingMove(downloadId, destDir) {
 }
 
 function popPendingMove(downloadId) {
-  const memDest = pendingFullMoveIds.get(downloadId);
+  const memSpec = pendingFullMoveIds.get(downloadId);
   pendingFullMoveIds.delete(downloadId);
   const key = String(downloadId);
-  let resolvedDest = memDest || null;
+  let resolvedSpec = memSpec || null;
   moveQueue = moveQueue.then(async () => {
     const stored = await storageGetRaw([MOVE_QUEUE_KEY]);
     const map = (stored.data && stored.data[MOVE_QUEUE_KEY] && typeof stored.data[MOVE_QUEUE_KEY] === "object")
       ? Object.assign({}, stored.data[MOVE_QUEUE_KEY])
       : {};
     if (map[key]) {
-      if (!resolvedDest && map[key].destDir) resolvedDest = map[key].destDir;
+      if (!resolvedSpec && (map[key].destDir || map[key].relFolder)) resolvedSpec = map[key];
       delete map[key];
       await storageSetRaw({ [MOVE_QUEUE_KEY]: map });
     }
   }).catch(() => {});
-  return moveQueue.then(() => resolvedDest);
+  return moveQueue.then(() => resolvedSpec);
 }
 
 function applySuggestedFilename(dl, item, pd, suggest) {
@@ -471,7 +473,7 @@ try {
     });
   } else if (dl && dl.onCreated) {
     dl.onCreated.addListener(async (item) => {
-      if (!item || !item.url || item.url.startsWith("blob:")) return;
+      if (!item || !item.url) return;
       if (requeuedDownloadUrls.has(item.url)) {
         requeuedDownloadUrls.delete(item.url);
         return;
@@ -479,6 +481,20 @@ try {
       if (!isNotebookLMDownload(item)) return;
       const pd = await consumeNextPendingDownload();
       if (!pd) return;
+      const moveSpec = {
+        destDir: pd.fullPath || "",
+        relFolder: pd.fullPath ? "" : (pd.folder || "NotebookLM_Outputs"),
+        newName: pd.filename || ""
+      };
+      if (item.url.startsWith("blob:") || item.url.startsWith("data:")) {
+        if (item.id != null) await savePendingMove(item.id, moveSpec);
+        return;
+      }
+      const ping = await fetchLocalServer("/api/ping", { method: "GET" }, 500);
+      if (ping.ok && item.id != null) {
+        await savePendingMove(item.id, moveSpec);
+        return;
+      }
       const ext = inferExtension(item);
       const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
       try {
@@ -496,8 +512,10 @@ try {
   if (dl && dl.onChanged) {
     dl.onChanged.addListener(async (delta) => {
       if (!delta || !delta.state || delta.state.current !== "complete") return;
-      const destDir = await popPendingMove(delta.id);
-      if (!destDir) return;
+      const moveSpec = await popPendingMove(delta.id);
+      if (!moveSpec) return;
+      const payload = typeof moveSpec === "string" ? { destDir: moveSpec } : moveSpec;
+      const destLabel = payload.destDir || payload.relFolder || "folder";
       try {
         const items = await downloadsSearch({ id: delta.id });
         const src = items && items[0] && items[0].filename;
@@ -508,12 +526,12 @@ try {
         const res = await fetchLocalServer("/api/move-download", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ src, destDir })
+          body: JSON.stringify({ src, destDir: payload.destDir || "", relFolder: payload.relFolder || "", newName: payload.newName || "" })
         }, 15000);
         if (!res.ok) {
           const errMsg = (res.data && res.data.error) || res.error || `HTTP ${res.status || "error"}`;
           console.warn("Move download failed:", errMsg);
-          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed (${src} -> ${destDir}): ${errMsg}` }]);
+          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed (${src} -> ${destLabel}): ${errMsg}` }]);
         }
       } catch (e) {
         const errMsg = (e && e.message) || String(e);

@@ -139,7 +139,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        if self.path.split("?", 1)[0] == "/api/pick-folder":
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/ping":
+            if not self._origin_allowed():
+                self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                return
+            self._send_json(200, {"ok": True, "version": "7.10.6"})
+            return
+        if path_only == "/api/pick-folder":
             if not self._origin_allowed():
                 self._send_json(403, {"ok": False, "error": "Origin not allowed"})
                 return
@@ -192,22 +199,46 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
             raw_src = data.get("src")
             raw_dest = data.get("destDir")
+            raw_rel = data.get("relFolder")
+            raw_new_name = data.get("newName")
             if not isinstance(raw_src, str) or not raw_src.strip():
                 raise ValueError("Source path is required")
-            if not isinstance(raw_dest, str) or not raw_dest.strip():
-                raise ValueError("Destination directory is required")
 
             src = os.path.abspath(raw_src.strip())
-            dest_dir = os.path.abspath(raw_dest.strip())
             if not os.path.isfile(src):
                 raise ValueError("Source file not found")
 
             allowed_dirs = _get_allowed_download_dirs()
-            if not any(_is_within_dir(src, d) for d in allowed_dirs):
+            matched_download_root = next((d for d in allowed_dirs if _is_within_dir(src, d)), None)
+            if not matched_download_root:
                 raise ValueError("Source must be inside Downloads")
 
+            if isinstance(raw_dest, str) and raw_dest.strip():
+                dest_dir = os.path.abspath(raw_dest.strip())
+            elif isinstance(raw_rel, str) and raw_rel.strip():
+                rel_parts = [
+                    re.sub(r'[<>:"|?*\x00-\x1f]', "_", p.strip()).strip(". ")
+                    for p in re.split(r"[/\\]+", raw_rel.strip())
+                    if p.strip() and p.strip() not in (".", "..")
+                ]
+                rel_parts = [p for p in rel_parts if p]
+                if not rel_parts:
+                    raise ValueError("Invalid relative folder")
+                dest_dir = os.path.abspath(os.path.join(matched_download_root, *rel_parts))
+                if not _is_within_dir(dest_dir, matched_download_root):
+                    raise ValueError("Relative folder escapes Downloads")
+            else:
+                raise ValueError("Destination directory is required")
+
+            target_filename = os.path.basename(src)
+            if isinstance(raw_new_name, str) and raw_new_name.strip():
+                _, ext = os.path.splitext(target_filename)
+                clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_new_name.strip()).strip(". ")[:120]
+                if clean_name:
+                    target_filename = f"{clean_name}{ext}"
+
             os.makedirs(dest_dir, exist_ok=True)
-            dest_path = _unique_dest_path(dest_dir, os.path.basename(src))
+            dest_path = _unique_dest_path(dest_dir, target_filename)
             _move_with_retry(src, dest_path)
             self._send_json(200, {"ok": True, "dest": dest_path})
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
