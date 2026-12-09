@@ -1097,6 +1097,15 @@ function sliceEpisodesFromMarkers(rawText, items) {
       continue;
     }
 
+    // Include leading emoji/marker immediately before "Short N:" / "Episode N:" if inline
+    if (hIdx > 0 && hIdx < text.length) {
+      const prefixSlice = text.slice(Math.max(0, hIdx - 6), hIdx);
+      const emojiMatch = prefixSlice.match(/([^\w\s\n"'.:;!?()\[\]]+[ \t]*)$/);
+      if (emojiMatch && emojiMatch[1]) {
+        hIdx -= emojiMatch[1].length;
+      }
+    }
+
     located.push({ item: it, hIdx });
     searchFrom = hIdx + Math.max(hText.length, 1);
   }
@@ -1437,6 +1446,7 @@ function setupAutoSplit() {
   const btnToggleKey = document.getElementById("btn-toggle-key-visibility");
 
   const existingKey = (localStorage.getItem("nlm_gemini_api_key") || "").trim();
+  const keyBarEl = document.getElementById("gemini-key-bar");
   if (existingKey && keyInput) {
     keyInput.value = existingKey;
     if (keyStatus) keyStatus.textContent = "✅ Custom Key Saved (Ready)";
@@ -1446,6 +1456,7 @@ function setupAutoSplit() {
       .then((st) => {
         if (st && st.ok && st.groqConfigured && !keyInput?.value?.trim()) {
           keyStatus.textContent = `✅ Groq AI Ready (${st.groqKeyCount} keys in .env)`;
+          if (keyBarEl) keyBarEl.style.display = "none";
         }
       })
       .catch(() => {});
@@ -1546,6 +1557,11 @@ function applyFilterAndSearch() {
 // Clean Smart Dynamic Parser without hardcoding - handles Episodes, Shorts, Points, Prompts, Markdown and code blocks
 function parseRawShortsText(text) {
   if (!text || !text.trim()) return [];
+
+  // Normalize inline emoji/heading markers like ."📱 Short 5: onto their own line
+  text = String(text)
+    .replace(/\r\n/g, "\n")
+    .replace(/([^\n])[ \t]*(📱[ \t]*(?:Short|Episode)[ \t]*#?[ \t]*\d+[ \t]*[:\-—])/gi, "$1\n$2");
 
   const results = [];
 
