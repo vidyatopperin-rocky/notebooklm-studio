@@ -54,20 +54,36 @@ def _load_env_groq_keys():
 
 
 def _split_text_chunks(raw_text, max_chars=22000):
-    """Split large bulk text into chunks along blank-line boundaries."""
+    """Split large bulk text into chunks at block boundaries (never mid-heading)."""
     text = raw_text.replace("\r\n", "\n")
     if len(text) <= max_chars:
         return [text]
+    boundary_re = re.compile(
+        r"(?:📱[ \t]*(?:Short|Episode)|(?:\n|^)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(?:Episode|Short|Prompt|Topic)[ \t]*#?[ \t]*\d+[ \t]*[:\-—])",
+        re.IGNORECASE,
+    )
     chunks = []
     start = 0
     n = len(text)
     while start < n:
         end = min(start + max_chars, n)
         if end < n:
-            cut = text.rfind("\n\n", start + max_chars // 2, end)
-            if cut == -1:
-                cut = text.rfind("\n", start + max_chars // 2, end)
-            if cut != -1 and cut > start:
+            search_lo = start + max_chars // 2
+            cut = -1
+            # Prefer cutting right before a Short/Episode/Prompt marker
+            for m in boundary_re.finditer(text, search_lo, end):
+                cut = m.start()
+                if text[cut] == "\n":
+                    cut += 1
+            if cut <= start:
+                cut = text.rfind("\n\n", search_lo, end)
+                if cut != -1:
+                    cut += 2
+            if cut <= start:
+                cut = text.rfind("\n", search_lo, end)
+                if cut != -1:
+                    cut += 1
+            if cut > start:
                 end = cut
         chunk = text[start:end].strip()
         if chunk:

@@ -1136,8 +1136,11 @@ function sliceEpisodesFromMarkers(rawText, items) {
     const nextStart = (i + 1 < located.length) ? located[i + 1].startIdx : text.length;
     const prompt = text.substring(cur.startIdx, nextStart).trim();
     if (!prompt) continue;
+    const rawNum = parseInt(cur.item.number, 10);
+    const prevNum = results.length > 0 ? results[results.length - 1].number : 0;
+    const seqNum = (!isNaN(rawNum) && rawNum > prevNum) ? rawNum : (prevNum + 1);
     results.push({
-      number: cur.item.number || (results.length + 1),
+      number: seqNum,
       title: cur.item.title || cur.item.unique_heading || `Item ${results.length + 1}`,
       prompt: prompt
     });
@@ -1168,13 +1171,28 @@ function _parseAIJsonItems(rawContent) {
 function _splitTextChunksBrowser(rawText, maxChars = 22000) {
   const text = String(rawText || "").replace(/\r\n/g, "\n");
   if (text.length <= maxChars) return [text];
+  const boundaryRe = /(?:📱[ \t]*(?:Short|Episode)|(?:\n|^)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(?:Episode|Short|Prompt|Topic)[ \t]*#?[ \t]*\d+[ \t]*[:\-—])/gi;
   const chunks = [];
   let start = 0;
   while (start < text.length) {
     let end = Math.min(start + maxChars, text.length);
     if (end < text.length) {
-      let cut = text.lastIndexOf("\n\n", end);
-      if (cut < start + Math.floor(maxChars / 2)) cut = text.lastIndexOf("\n", end);
+      const searchLo = start + Math.floor(maxChars / 2);
+      let cut = -1;
+      boundaryRe.lastIndex = searchLo;
+      let m;
+      while ((m = boundaryRe.exec(text)) !== null && m.index < end) {
+        cut = m.index;
+        if (text[cut] === "\n") cut += 1;
+      }
+      if (cut <= start) {
+        const dbl = text.lastIndexOf("\n\n", end);
+        if (dbl >= searchLo) cut = dbl + 2;
+      }
+      if (cut <= start) {
+        const sgl = text.lastIndexOf("\n", end);
+        if (sgl >= searchLo) cut = sgl + 1;
+      }
       if (cut > start) end = cut;
     }
     const chunk = text.slice(start, end).trim();
