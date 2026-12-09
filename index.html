@@ -246,22 +246,22 @@ Strong vs Weak Acid — Difference
                   <span class="btn-split-icon">⚡</span>
                   <span>Local Split</span>
                 </button>
-                <button id="btn-ai-split" class="btn-ai-split" title="Google Gemini AI se perfectly alag-alag karo bina kuch chhore">
+                <button id="btn-ai-split" class="btn-ai-split" title="Groq / Gemini AI se perfectly alag-alag karo bina kuch chhore">
                   <span class="btn-split-icon">🤖</span>
-                  <span>AI Smart Split (Gemini)</span>
+                  <span>AI Smart Split (Groq / Gemini)</span>
                 </button>
               </div>
             </div>
 
             <div class="gemini-key-bar" id="gemini-key-bar">
               <div class="gemini-key-inner">
-                <span class="gemini-key-label">🔑 <b>Gemini API Key:</b></span>
-                <input type="password" id="gemini-api-key-input" class="gemini-key-input" placeholder="Paste Gemini API key (AQ... ya AIza...)" autocomplete="off" />
+                <span class="gemini-key-label">🔑 <b>AI API Key:</b></span>
+                <input type="password" id="gemini-api-key-input" class="gemini-key-input" placeholder="Optional: Groq (gsk_...) ya Gemini (AIza...) key daalein" autocomplete="off" />
                 <button type="button" id="btn-save-gemini-key" class="btn-save-key">Save Key</button>
                 <button type="button" id="btn-toggle-key-visibility" class="btn-toggle-key" title="Show/Hide Key">👁️</button>
                 <span id="gemini-key-status" class="gemini-key-status"></span>
               </div>
-              <div class="gemini-key-hint">💡 Key aapke browser ke <code>localStorage</code> mein safe rehti hai (GitHub ya kisi server par nahi jati). AI Smart Split har prompt ko shuru se ant tak bina truncate kiye alag-alag box banata hai.</div>
+              <div class="gemini-key-hint">💡 Server ke <code>.env</code> mein saved Groq keys automatic kaam karti hain (fallback rotation ke saath). Chahein to upar custom Groq/Gemini key bhi save kar sakte hain.</div>
             </div>
           </div>
         </div>

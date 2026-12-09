@@ -1026,39 +1026,89 @@ function isPreambleLine(str) {
   return /(?:Podcast|Series|Chapter|VidyaTopper|Course)\s*[:\-]/i.test(trimmed) || /^#+\s+/m.test(trimmed);
 }
 
+function _normHeadingForMatch(str) {
+  return String(str || "")
+    .replace(/^[\s#>*`"'\-\u2013\u2014]+/, "")
+    .replace(/[\*_`]+/g, "")
+    .replace(/[^\p{L}\p{N}\s:.-]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 function sliceEpisodesFromMarkers(rawText, items) {
   if (!items || !items.length) return [];
+  const text = String(rawText || "").replace(/\r\n/g, "\n");
+  const lines = text.split("\n");
+  const lineOffsets = [];
+  let offset = 0;
+  for (let i = 0; i < lines.length; i++) {
+    lineOffsets.push({
+      start: offset,
+      raw: lines[i],
+      norm: _normHeadingForMatch(lines[i])
+    });
+    offset += lines[i].length + 1;
+  }
+
   const located = [];
   let searchFrom = 0;
 
   for (let i = 0; i < items.length; i++) {
-    const it = items[i];
+    const it = items[i] || {};
     let hIdx = -1;
-    const hText = (it.unique_heading || "").trim();
+    const hText = String(it.unique_heading || "").trim();
+    const titleText = String(it.title || "").trim();
 
     if (hText) {
-      hIdx = rawText.indexOf(hText, searchFrom);
-      if (hIdx === -1) {
-        hIdx = rawText.indexOf(hText.slice(0, 25), searchFrom);
+      hIdx = text.indexOf(hText, searchFrom);
+      if (hIdx === -1 && hText.length > 12) {
+        hIdx = text.indexOf(hText.slice(0, 28), searchFrom);
       }
       if (hIdx === -1) {
-        hIdx = rawText.indexOf(hText);
+        const normH = _normHeadingForMatch(hText);
+        if (normH.length >= 4) {
+          const matchLine = lineOffsets.find((ln) => ln.start >= searchFrom && ln.norm && (ln.norm === normH || ln.norm.includes(normH) || normH.includes(ln.norm)));
+          if (matchLine) hIdx = matchLine.start;
+        }
       }
     }
-    located.push({ item: it, hIdx: hIdx !== -1 ? hIdx : searchFrom });
-    if (hIdx !== -1) {
-      searchFrom = hIdx + (hText.length || 1);
+
+    if (hIdx === -1 && titleText) {
+      hIdx = text.indexOf(titleText, searchFrom);
+      if (hIdx === -1) {
+        const normT = _normHeadingForMatch(titleText);
+        if (normT.length >= 4) {
+          const matchLine = lineOffsets.find((ln) => ln.start >= searchFrom && ln.norm && (ln.norm === normT || ln.norm.includes(normT)));
+          if (matchLine) hIdx = matchLine.start;
+        }
+      }
     }
+
+    if (hIdx === -1) {
+      if (located.length === 0) {
+        hIdx = 0;
+      } else {
+        continue;
+      }
+    }
+
+    if (located.length > 0 && hIdx <= located[located.length - 1].hIdx) {
+      continue;
+    }
+
+    located.push({ item: it, hIdx });
+    searchFrom = hIdx + Math.max(hText.length, 1);
   }
 
   // Preambles: only rewind if immediately preceding text is a genuine series/podcast header
   for (let i = 0; i < located.length; i++) {
     const cur = located[i];
-    const prevBoundary = i > 0 ? (located[i - 1].endIdx || located[i - 1].hIdx) : 0;
+    const prevBoundary = i > 0 ? (located[i - 1].hIdx + 1) : 0;
     let startIdx = cur.hIdx;
 
     if (cur.hIdx > prevBoundary) {
-      const inBetween = rawText.substring(prevBoundary, cur.hIdx);
+      const inBetween = text.substring(prevBoundary, cur.hIdx);
       const parts = inBetween.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
       if (parts.length > 0) {
         const lastPart = parts[parts.length - 1];
@@ -1074,19 +1124,148 @@ function sliceEpisodesFromMarkers(rawText, items) {
   const results = [];
   for (let i = 0; i < located.length; i++) {
     const cur = located[i];
-    const nextStart = (i + 1 < located.length) ? located[i + 1].startIdx : rawText.length;
-    cur.endIdx = nextStart;
-    const prompt = rawText.substring(cur.startIdx, nextStart).trim();
+    const nextStart = (i + 1 < located.length) ? located[i + 1].startIdx : text.length;
+    const prompt = text.substring(cur.startIdx, nextStart).trim();
+    if (!prompt) continue;
     results.push({
-      number: cur.item.number || (i + 1),
-      title: cur.item.title || cur.item.unique_heading || `Item ${i + 1}`,
+      number: cur.item.number || (results.length + 1),
+      title: cur.item.title || cur.item.unique_heading || `Item ${results.length + 1}`,
       prompt: prompt
     });
+  }
+
+  if (items.length > 1 && results.length <= 1 && typeof parseRawShortsText === "function") {
+    const fallback = parseRawShortsText(text);
+    if (fallback.length > results.length) return fallback;
   }
   return results;
 }
 
+function _parseAIJsonItems(rawContent) {
+  let txt = String(rawContent || "").trim();
+  if (txt.startsWith("```")) {
+    txt = txt.replace(/^```[a-zA-Z0-9_-]*\s*/, "").replace(/\s*```$/, "").trim();
+  }
+  const parsed = JSON.parse(txt);
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === "object") {
+    for (const k of ["items", "prompts", "episodes", "shorts", "data", "result"]) {
+      if (Array.isArray(parsed[k])) return parsed[k];
+    }
+  }
+  throw new Error("AI response valid array nahi tha.");
+}
+
+function _splitTextChunksBrowser(rawText, maxChars = 22000) {
+  const text = String(rawText || "").replace(/\r\n/g, "\n");
+  if (text.length <= maxChars) return [text];
+  const chunks = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(start + maxChars, text.length);
+    if (end < text.length) {
+      let cut = text.lastIndexOf("\n\n", end);
+      if (cut < start + Math.floor(maxChars / 2)) cut = text.lastIndexOf("\n", end);
+      if (cut > start) end = cut;
+    }
+    const chunk = text.slice(start, end).trim();
+    if (chunk) chunks.push(chunk);
+    start = end;
+  }
+  return chunks.length ? chunks : [text];
+}
+
+async function _directGroqSplitChunk(chunkText, groqKeys) {
+  const models = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
+  let lastErr = "Groq API error";
+  for (const model of models) {
+    for (const key of groqKeys) {
+      try {
+        const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${key}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            model,
+            temperature: 0.1,
+            max_tokens: 8192,
+            response_format: { type: "json_object" },
+            messages: [
+              { role: "system", content: 'You are a precise text segmentation assistant. Return ONLY valid JSON with key "items".' },
+              {
+                role: "user",
+                content: `Identify EVERY single short, episode, or prompt block in the text. Do NOT merge multiple prompts together and do NOT skip any block. Return JSON object {"items": [{"number": 1, "title": "Short X: ...", "unique_heading": "exact verbatim first line where this block begins"}]}.\n\nText:\n${chunkText}`
+              }
+            ]
+          })
+        });
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          lastErr = errData?.error?.message || `HTTP ${resp.status}`;
+          continue;
+        }
+        const data = await resp.json();
+        const content = data?.choices?.[0]?.message?.content || "";
+        const items = _parseAIJsonItems(content);
+        if (items.length > 0) return items;
+      } catch (e) {
+        lastErr = e.message || String(e);
+      }
+    }
+  }
+  throw new Error(`Groq API Error: ${lastErr}`);
+}
+
+async function _directGroqSplit(rawText, groqKeys) {
+  const chunks = _splitTextChunksBrowser(rawText);
+  const allItems = [];
+  for (const chunk of chunks) {
+    const items = await _directGroqSplitChunk(chunk, groqKeys);
+    allItems.push(...items);
+  }
+  return allItems;
+}
+
+function _isLocalDashboardServer() {
+  return typeof location !== "undefined" && /^https?:$/i.test(location.protocol) && /^(localhost|127\.0\.0\.1)$/i.test(location.hostname);
+}
+
 async function parseWithGemini(rawText, apiKey) {
+  if (_isLocalDashboardServer()) {
+    try {
+      const resp = await fetch("/api/ai-split", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rawText, apiKey: apiKey || "" })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data && data.ok && Array.isArray(data.items) && data.items.length > 0) {
+        return sliceEpisodesFromMarkers(rawText, data.items);
+      }
+      if (resp.status !== 404 && resp.status !== 405) {
+        throw new Error(data?.error || `AI Server HTTP ${resp.status}`);
+      }
+    } catch (err) {
+      if (!apiKey) throw err;
+      if (!/404|405|Failed to fetch|NetworkError/i.test(String(err.message || ""))) {
+        throw err;
+      }
+    }
+  }
+
+  const keys = String(apiKey || "").split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  if (!keys.length) {
+    throw new Error("Koi API key nahi mili. Dashboard server chalayein ya API Key enter karein.");
+  }
+
+  const groqKeys = keys.filter((k) => k.startsWith("gsk_"));
+  if (groqKeys.length > 0) {
+    const items = await _directGroqSplit(rawText, groqKeys);
+    return sliceEpisodesFromMarkers(rawText, items);
+  }
+
   const prompt = `Identify every single short/episode/prompt block in the text.
 Return strictly a valid JSON array of objects:
 [
@@ -1114,7 +1293,7 @@ Return strictly a valid JSON array of objects:
     }
   };
 
-  const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`, {
+  const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${keys[0]}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
@@ -1130,7 +1309,7 @@ Return strictly a valid JSON array of objects:
   const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!rawJson) throw new Error("Gemini API se koi response nahi mila.");
 
-  const items = JSON.parse(rawJson);
+  const items = _parseAIJsonItems(rawJson);
   if (!Array.isArray(items) || items.length === 0) {
     throw new Error("Gemini response valid array nahi tha.");
   }
@@ -1155,11 +1334,20 @@ async function performAISplit() {
     apiKey = inputKey;
     try { localStorage.setItem("nlm_gemini_api_key", apiKey); } catch (e) {}
   }
-  if (!apiKey) {
+
+  let serverGroqReady = false;
+  if (!apiKey && _isLocalDashboardServer()) {
+    try {
+      const st = await fetch("/api/ai-status").then((r) => r.json());
+      serverGroqReady = Boolean(st && st.ok && st.groqConfigured);
+    } catch (e) {}
+  }
+
+  if (!apiKey && !serverGroqReady) {
     const keyBar = document.getElementById("gemini-key-bar");
     if (keyBar) keyBar.scrollIntoView({ behavior: "smooth", block: "center" });
     document.getElementById("gemini-api-key-input")?.focus();
-    alert("⚠️ Kripya pehle apna Gemini API Key enter kijiye aur 'Save Key' dabaiye!");
+    alert("⚠️ Kripya pehle apna Groq (gsk_...) ya Gemini API Key enter kijiye aur 'Save Key' dabaiye!");
     return;
   }
 
@@ -1169,7 +1357,7 @@ async function performAISplit() {
     btnAi.disabled = true;
     btnAi.innerHTML = '<span>⏳</span><span>AI alag kar raha hai...</span>';
   }
-  updateGlobalStatus("🤖 Gemini 2.5 Flash prompts ko bina kisi katauti ke analyze kar raha hai...", "info");
+  updateGlobalStatus("🤖 AI prompts ko bina kisi katauti ke analyze kar raha hai...", "info");
 
   try {
     const parsed = await parseWithGemini(raw, apiKey);
@@ -1251,7 +1439,16 @@ function setupAutoSplit() {
   const existingKey = (localStorage.getItem("nlm_gemini_api_key") || "").trim();
   if (existingKey && keyInput) {
     keyInput.value = existingKey;
-    if (keyStatus) keyStatus.textContent = "✅ Key Saved (Ready)";
+    if (keyStatus) keyStatus.textContent = "✅ Custom Key Saved (Ready)";
+  } else if (keyStatus && _isLocalDashboardServer()) {
+    fetch("/api/ai-status")
+      .then((r) => r.json())
+      .then((st) => {
+        if (st && st.ok && st.groqConfigured && !keyInput?.value?.trim()) {
+          keyStatus.textContent = `✅ Groq AI Ready (${st.groqKeyCount} keys in .env)`;
+        }
+      })
+      .catch(() => {});
   }
 
   if (btnSaveKey) {
@@ -1259,12 +1456,12 @@ function setupAutoSplit() {
       const val = (keyInput ? keyInput.value : "").trim();
       if (!val) {
         try { localStorage.removeItem("nlm_gemini_api_key"); } catch (e) {}
-        if (keyStatus) keyStatus.textContent = "⚠️ Key removed";
-        alert("Gemini API Key remove kar di gayi hai.");
+        if (keyStatus) keyStatus.textContent = "ℹ️ Using .env Groq keys (if configured)";
+        alert("Custom API Key remove kar di gayi hai (ab .env Groq keys use hongi).");
       } else {
         try { localStorage.setItem("nlm_gemini_api_key", val); } catch (e) {}
         if (keyStatus) keyStatus.textContent = "✅ Key Saved!";
-        alert("✅ Gemini API Key browser mein safely save ho gayi!");
+        alert("✅ API Key browser mein safely save ho gayi!");
       }
     });
   }

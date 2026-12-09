@@ -7,14 +7,254 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 
 PORT = 8000
 DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 MAX_POST_BYTES = 1_048_576  # 1 MiB
+MAX_AI_POST_BYTES = 4_194_304  # 4 MiB for large bulk prompts
+GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 _ALLOWED_ORIGIN_RE = re.compile(
     r"^(?:http://(?:localhost|127\.0\.0\.1)(?::\d+)?|(?:chrome|moz)-extension://[^/\s]+)$"
 )
+
+
+def _load_env_groq_keys():
+    """Load Groq API keys from .env in DIRECTORY or process environment."""
+    keys = []
+    seen = set()
+
+    def _add_raw(raw_val):
+        for part in re.split(r"[\s,;]+", raw_val or ""):
+            k = part.strip().strip('"').strip("'")
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+
+    env_path = os.path.join(DIRECTORY, ".env")
+    if os.path.isfile(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    name, val = line.split("=", 1)
+                    if name.strip() in ("GROQ_API_KEYS", "GROQ_API_KEY"):
+                        _add_raw(val)
+        except OSError:
+            pass
+
+    for env_name in ("GROQ_API_KEYS", "GROQ_API_KEY"):
+        _add_raw(os.environ.get(env_name, ""))
+
+    return keys
+
+
+def _split_text_chunks(raw_text, max_chars=22000):
+    """Split large bulk text into chunks along blank-line boundaries."""
+    text = raw_text.replace("\r\n", "\n")
+    if len(text) <= max_chars:
+        return [text]
+    chunks = []
+    start = 0
+    n = len(text)
+    while start < n:
+        end = min(start + max_chars, n)
+        if end < n:
+            cut = text.rfind("\n\n", start + max_chars // 2, end)
+            if cut == -1:
+                cut = text.rfind("\n", start + max_chars // 2, end)
+            if cut != -1 and cut > start:
+                end = cut
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start = end
+    return chunks or [text]
+
+
+def _extract_json_items(raw_content):
+    """Parse JSON from AI output, tolerating code fences and wrapper objects."""
+    txt = (raw_content or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", txt)
+        txt = re.sub(r"\s*```$", "", txt).strip()
+    parsed = json.loads(txt)
+    if isinstance(parsed, dict):
+        for key in ("items", "prompts", "episodes", "shorts", "data", "result"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return val
+        raise ValueError("AI JSON object did not contain an items array")
+    if isinstance(parsed, list):
+        return parsed
+    raise ValueError("AI response was not a JSON array or object")
+
+
+def _call_groq_chunk(chunk_text, api_keys):
+    """Call Groq chat completions with automatic key rotation and model fallback."""
+    system_msg = (
+        "You are a precise text segmentation assistant. "
+        "Return ONLY valid JSON with key \"items\"."
+    )
+    user_msg = (
+        "Identify EVERY single short, episode, or prompt block in the text below. "
+        "Do NOT merge multiple prompts together and do NOT skip any block.\n"
+        "Return strictly a JSON object in this format:\n"
+        "{\n"
+        '  "items": [\n'
+        "    {\n"
+        '      "number": 1,\n'
+        '      "title": "Short 1: ... or Episode 1: ... or concise title",\n'
+        '      "unique_heading": "exact verbatim first line where this block starts in the text"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "Text to analyze:\n"
+        f"{chunk_text}"
+    )
+
+    last_err = "No Groq API keys available"
+    for model in GROQ_MODELS:
+        for idx, key in enumerate(api_keys, start=1):
+            payload = {
+                "model": model,
+                "temperature": 0.1,
+                "max_tokens": 8192,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+            }
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "NotebookLM-Studio/1.0",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                items = _extract_json_items(content)
+                if items:
+                    return items, model
+                last_err = f"Groq ({model}, key #{idx}) returned empty items"
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                try:
+                    err_msg = json.loads(err_body).get("error", {}).get("message") or err_body
+                except Exception:
+                    err_msg = err_body or exc.reason
+                last_err = f"Groq HTTP {exc.code} (key #{idx}, {model}): {err_msg}"
+                continue
+            except Exception as exc:
+                last_err = f"Groq error (key #{idx}, {model}): {exc}"
+                continue
+
+    raise RuntimeError(last_err)
+
+
+def _call_gemini_chunk(chunk_text, api_keys):
+    """Call Gemini generateContent with key rotation."""
+    prompt = (
+        "Identify every single short/episode/prompt block in the text.\n"
+        "Return strictly a valid JSON array of objects:\n"
+        '[{"number": 1, "title": "Short X: ... or Episode X: ...", '
+        '"unique_heading": "exact verbatim first line where this block begins"}]'
+    )
+    last_err = "No Gemini API keys available"
+    for idx, key in enumerate(api_keys, start=1):
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": f"{prompt}\n\nHere is the raw text to analyze:\n{chunk_text}"}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingBudget": 0},
+                "maxOutputTokens": 8192,
+            },
+        }
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw_json = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+            items = _extract_json_items(raw_json)
+            if items:
+                return items, "gemini-2.5-flash"
+            last_err = f"Gemini (key #{idx}) returned empty items"
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            try:
+                err_msg = json.loads(err_body).get("error", {}).get("message") or err_body
+            except Exception:
+                err_msg = err_body or exc.reason
+            last_err = f"Gemini HTTP {exc.code} (key #{idx}): {err_msg}"
+            continue
+        except Exception as exc:
+            last_err = f"Gemini error (key #{idx}): {exc}"
+            continue
+    raise RuntimeError(last_err)
+
+
+def _run_ai_split(raw_text, user_api_key=""):
+    """Split raw_text into prompt items using user keys or .env Groq keys."""
+    user_keys = [
+        k.strip().strip('"').strip("'")
+        for k in re.split(r"[\s,;]+", user_api_key or "")
+        if k.strip()
+    ]
+    groq_keys = [k for k in user_keys if k.startswith("gsk_")]
+    gemini_keys = [k for k in user_keys if not k.startswith("gsk_")]
+    env_groq_keys = _load_env_groq_keys()
+
+    if groq_keys:
+        provider = "groq"
+        active_keys = groq_keys + [k for k in env_groq_keys if k not in groq_keys]
+    elif gemini_keys:
+        provider = "gemini"
+        active_keys = gemini_keys
+    elif env_groq_keys:
+        provider = "groq"
+        active_keys = env_groq_keys
+    else:
+        raise ValueError("Koi API key nahi mili. .env mein GROQ_API_KEYS daalein ya UI mein key save karein.")
+
+    chunks = _split_text_chunks(raw_text)
+    all_items = []
+    used_model = ""
+    for chunk in chunks:
+        if provider == "groq":
+            items, used_model = _call_groq_chunk(chunk, active_keys)
+        else:
+            try:
+                items, used_model = _call_gemini_chunk(chunk, active_keys)
+            except Exception:
+                if env_groq_keys:
+                    provider = "groq"
+                    items, used_model = _call_groq_chunk(chunk, env_groq_keys)
+                else:
+                    raise
+        all_items.extend(items)
+
+    return {"ok": True, "provider": provider, "model": used_model, "items": all_items}
 
 
 def _get_allowed_download_dirs():
@@ -146,6 +386,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
             self._send_json(200, {"ok": True, "version": "7.10.6"})
             return
+        if path_only == "/api/ai-status":
+            if not self._origin_allowed():
+                self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                return
+            env_keys = _load_env_groq_keys()
+            self._send_json(200, {"ok": True, "groqConfigured": len(env_keys) > 0, "groqKeyCount": len(env_keys)})
+            return
         if path_only == "/api/pick-folder":
             if not self._origin_allowed():
                 self._send_json(403, {"ok": False, "error": "Origin not allowed"})
@@ -177,11 +424,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/api/move-download":
+        path_only = self.path.split("?", 1)[0]
+        if path_only not in ("/api/move-download", "/api/ai-split"):
             self.send_error(404)
             return
         if not self._origin_allowed():
             self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+            return
+        if path_only == "/api/ai-split":
+            try:
+                raw_len = (self.headers.get("Content-Length") or "").strip()
+                try:
+                    length = int(raw_len)
+                except ValueError as exc:
+                    raise ValueError("Invalid Content-Length") from exc
+                if length <= 0 or length > MAX_AI_POST_BYTES:
+                    raise ValueError(f"Content-Length must be between 1 and {MAX_AI_POST_BYTES} bytes")
+                raw_body = self.rfile.read(length)
+                data = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Request body must be a JSON object")
+                raw_text = data.get("rawText")
+                user_key = data.get("apiKey") or ""
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    raise ValueError("rawText is required")
+                result = _run_ai_split(raw_text, user_key if isinstance(user_key, str) else "")
+                self._send_json(200, result)
+            except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
+            except Exception as e:
+                self._send_json(502, {"ok": False, "error": str(e)})
             return
         try:
             raw_len = (self.headers.get("Content-Length") or "").strip()
