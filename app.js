@@ -308,7 +308,7 @@ function initDashboardVersionIndicator() {
   const bannerText = document.getElementById("version-update-text");
   const dismissBtn = document.getElementById("btn-dismiss-version-banner");
 
-  if (verText) verText.textContent = "v" + DASHBOARD_VERSION;
+  if (verText) verText.textContent = "Dashboard v" + DASHBOARD_VERSION;
   if (badge) badge.title = "Dashboard v" + DASHBOARD_VERSION + " — " + DASHBOARD_VERSION_NOTE;
 
   let prevVer = null;
@@ -316,7 +316,7 @@ function initDashboardVersionIndicator() {
 
   if (prevVer !== DASHBOARD_VERSION) {
     if (badge) badge.classList.add("version-updated");
-    if (verText) verText.textContent = "v" + DASHBOARD_VERSION + " · NEW";
+    if (verText) verText.textContent = "Dashboard v" + DASHBOARD_VERSION + " · NEW";
     const msg = prevVer
       ? `🆕 Dashboard update hua hai: v${prevVer} → v${DASHBOARD_VERSION} (${DASHBOARD_VERSION_NOTE})`
       : `🆕 Dashboard v${DASHBOARD_VERSION} active (${DASHBOARD_VERSION_NOTE})`;
@@ -330,7 +330,7 @@ function initDashboardVersionIndicator() {
         try { localStorage.setItem("nlm_last_seen_version", DASHBOARD_VERSION); } catch (e) {}
         if (banner) banner.style.display = "none";
         if (badge) badge.classList.remove("version-updated");
-        if (verText) verText.textContent = "v" + DASHBOARD_VERSION;
+        if (verText) verText.textContent = "Dashboard v" + DASHBOARD_VERSION;
       });
     }
   }
