@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>NotebookLM Studio Hub - Auto Controller</title>
-  <link rel="stylesheet" href="style.css?v=7.10.3">
+  <link rel="stylesheet" href="style.css?v=7.10.8">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -49,12 +49,21 @@
         </div>
         <div class="topbar-meta">
           <button id="btn-open-paste" type="button" class="btn-cta">➕ Prompts paste karo</button>
+          <div id="dashboard-version-badge" class="browser-pill-badge version-pill" title="Dashboard Version">
+            <span id="dashboard-version-text">v7.10.8</span>
+          </div>
           <div id="browser-indicator" class="browser-pill-badge">
             <span id="browser-icon">🌐</span>
             <span id="browser-name">Detecting Browser...</span>
           </div>
         </div>
       </header>
+
+      <!-- VERSION UPDATE BANNER -->
+      <div id="version-update-banner" class="version-update-banner" style="display:none;">
+        <span id="version-update-text"></span>
+        <button id="btn-dismiss-version-banner" type="button" class="version-dismiss-btn">OK ✓</button>
+      </div>
 
       <!-- GLOBAL FEEDBACK BANNER -->
       <div id="control-status-box" class="status-box ready">
@@ -312,6 +321,6 @@ Strong vs Weak Acid — Difference
   </div>
 
   <script src="shorts_data.js?v=5.3.0"></script>
-  <script src="app.js?v=7.10.7"></script>
+  <script src="app.js?v=7.10.8"></script>
 </body>
 </html>

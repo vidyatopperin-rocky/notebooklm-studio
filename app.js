@@ -1,5 +1,8 @@
 // VidyaTopper Studio Dashboard - Dynamic CRUD & Auto-Batch Controller
 
+const DASHBOARD_VERSION = "7.10.8";
+const DASHBOARD_VERSION_NOTE = "En-dash (–) Short parser fix & dashboard version update indicator";
+
 let allShorts = [];
 let completedPoints = new Set();
 let downloadedPoints = new Set();
@@ -275,6 +278,7 @@ let commandInFlight = false;
 
 document.addEventListener("DOMContentLoaded", () => {
   const safeInit = (name, fn) => { try { fn(); } catch (e) { console.error("[init]", name, e); } };
+  safeInit("initDashboardVersionIndicator", initDashboardVersionIndicator);
   safeInit("initBrowserDetection", initBrowserDetection);
   freshInstall = localStorage.getItem("vt_user_shorts") === null;
   safeInit("loadShortsData", loadShortsData);
@@ -296,6 +300,41 @@ document.addEventListener("DOMContentLoaded", () => {
   safeInit("initBridgeHeartbeat", initBridgeHeartbeat);
   safeInit("initResumeState", initResumeState);
 });
+
+function initDashboardVersionIndicator() {
+  const badge = document.getElementById("dashboard-version-badge");
+  const verText = document.getElementById("dashboard-version-text");
+  const banner = document.getElementById("version-update-banner");
+  const bannerText = document.getElementById("version-update-text");
+  const dismissBtn = document.getElementById("btn-dismiss-version-banner");
+
+  if (verText) verText.textContent = "v" + DASHBOARD_VERSION;
+  if (badge) badge.title = "Dashboard v" + DASHBOARD_VERSION + " — " + DASHBOARD_VERSION_NOTE;
+
+  let prevVer = null;
+  try { prevVer = localStorage.getItem("nlm_last_seen_version"); } catch (e) {}
+
+  if (prevVer !== DASHBOARD_VERSION) {
+    if (badge) badge.classList.add("version-updated");
+    if (verText) verText.textContent = "v" + DASHBOARD_VERSION + " · NEW";
+    const msg = prevVer
+      ? `🆕 Dashboard update hua hai: v${prevVer} → v${DASHBOARD_VERSION} (${DASHBOARD_VERSION_NOTE})`
+      : `🆕 Dashboard v${DASHBOARD_VERSION} active (${DASHBOARD_VERSION_NOTE})`;
+    if (banner && bannerText) {
+      bannerText.textContent = msg;
+      banner.style.display = "flex";
+    }
+    if (typeof addLog === "function") addLog(msg, "ready");
+    if (dismissBtn) {
+      dismissBtn.addEventListener("click", () => {
+        try { localStorage.setItem("nlm_last_seen_version", DASHBOARD_VERSION); } catch (e) {}
+        if (banner) banner.style.display = "none";
+        if (badge) badge.classList.remove("version-updated");
+        if (verText) verText.textContent = "v" + DASHBOARD_VERSION;
+      });
+    }
+  }
+}
 
 function loadShortsData() {
   try {
@@ -1136,11 +1175,8 @@ function sliceEpisodesFromMarkers(rawText, items) {
     const nextStart = (i + 1 < located.length) ? located[i + 1].startIdx : text.length;
     const prompt = text.substring(cur.startIdx, nextStart).trim();
     if (!prompt) continue;
-    const rawNum = parseInt(cur.item.number, 10);
-    const prevNum = results.length > 0 ? results[results.length - 1].number : 0;
-    const seqNum = (!isNaN(rawNum) && rawNum > prevNum) ? rawNum : (prevNum + 1);
     results.push({
-      number: seqNum,
+      number: cur.item.number || (results.length + 1),
       title: cur.item.title || cur.item.unique_heading || `Item ${results.length + 1}`,
       prompt: prompt
     });
@@ -1171,28 +1207,13 @@ function _parseAIJsonItems(rawContent) {
 function _splitTextChunksBrowser(rawText, maxChars = 22000) {
   const text = String(rawText || "").replace(/\r\n/g, "\n");
   if (text.length <= maxChars) return [text];
-  const boundaryRe = /(?:📱[ \t]*(?:Short|Episode)|(?:\n|^)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(?:Episode|Short|Prompt|Topic)[ \t]*#?[ \t]*\d+[ \t]*[:\-—])/gi;
   const chunks = [];
   let start = 0;
   while (start < text.length) {
     let end = Math.min(start + maxChars, text.length);
     if (end < text.length) {
-      const searchLo = start + Math.floor(maxChars / 2);
-      let cut = -1;
-      boundaryRe.lastIndex = searchLo;
-      let m;
-      while ((m = boundaryRe.exec(text)) !== null && m.index < end) {
-        cut = m.index;
-        if (text[cut] === "\n") cut += 1;
-      }
-      if (cut <= start) {
-        const dbl = text.lastIndexOf("\n\n", end);
-        if (dbl >= searchLo) cut = dbl + 2;
-      }
-      if (cut <= start) {
-        const sgl = text.lastIndexOf("\n", end);
-        if (sgl >= searchLo) cut = sgl + 1;
-      }
+      let cut = text.lastIndexOf("\n\n", end);
+      if (cut < start + Math.floor(maxChars / 2)) cut = text.lastIndexOf("\n", end);
       if (cut > start) end = cut;
     }
     const chunk = text.slice(start, end).trim();
@@ -1579,7 +1600,7 @@ function parseRawShortsText(text) {
   // Normalize inline emoji/heading markers like ."📱 Short 5: onto their own line
   text = String(text)
     .replace(/\r\n/g, "\n")
-    .replace(/([^\n])[ \t]*(📱[ \t]*(?:Short|Episode)[ \t]*#?[ \t]*\d+[ \t]*[:\-—])/gi, "$1\n$2");
+    .replace(/([^\n])[ \t]*(📱[ \t]*(?:Short|Episode)[ \t]*#?[ \t]*\d+[ \t]*(?::|[\-\u2013\u2014](?!\d)))/gi, "$1\n$2");
 
   const results = [];
 
@@ -1602,19 +1623,19 @@ function parseRawShortsText(text) {
     tailText = text.substring(finalMark.index + finalMark[0].length);
   }
 
-  const epRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?Episode[ \t]*#?[ \t]*(\d+)[ \t]*[:\-—][ \t]*([^\r\n]*)/gi;
-  const shortRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?Short[ \t]*#?[ \t]*(\d+)[ \t]*[:\-—][ \t]*([^\r\n]*)/gi;
+  const epRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?Episode[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
+  const shortRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?Short[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
 
   let epCount = 0; while (epRegex.exec(mainText) !== null) epCount++;
   let shortCount = 0; while (shortRegex.exec(mainText) !== null) shortCount++;
 
   let sectionRegex;
   if (epCount >= 2) {
-    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode)[ \t]*#?[ \t]*(\d+)[ \t]*[:\-—][ \t]*([^\r\n]*)/gi;
+    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
   } else if (shortCount >= 2) {
-    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Short)[ \t]*#?[ \t]*(\d+)[ \t]*[:\-—][ \t]*([^\r\n]*)/gi;
+    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Short)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
   } else {
-    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode|Short|Point|Prompt|Topic)[ \t]*#?[ \t]*(\d+)[ \t]*[:\-—][ \t]*([^\r\n]*)/gi;
+    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode|Short|Point|Prompt|Topic)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
   }
 
   const matches = [];
@@ -1673,11 +1694,11 @@ function parseRawShortsText(text) {
       }
 
       let rawT = cur.rawTitle;
-      if (!rawT || !rawT.replace(/[\s*:—\-]/g, '')) {
+      if (!rawT || !rawT.replace(/[\s*:\-\u2013\u2014]/g, '')) {
         const nl = block.split(/\r?\n/).slice(1).map((x) => x.trim()).find((x) => x && !/^(?:Customi[sz]ed?\s+(?:Prompt|Topic)|Type|Category)\s*:/i.test(x));
         rawT = nl || '';
       }
-      let title = rawT.replace(/^[:—\-\s*]+|[:—\-\s*]+$/g, '').replace(/\s*\[.*?\]\(.*?\)/g, '').trim();
+      let title = rawT.replace(/^[:\-\u2013\u2014\s*]+|[:\-\u2013\u2014\s*]+$/g, '').replace(/\s*\[.*?\]\(.*?\)/g, '').trim();
       const promptText = extractPromptFromBlock(block);
 
       const kindLabel = cur.kind.replace(/^episode$/i, 'Episode').replace(/^short$/i, 'Short');

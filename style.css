@@ -1630,3 +1630,42 @@ body[data-sec="all"] .type-badge { display: inline-flex !important; background: 
 .batch-actions-bar .btn-batch-stop {
   flex: 1 1 180px;
 }
+
+/* ===== v7.10.8: DASHBOARD VERSION BADGE & UPDATE BANNER ===== */
+.version-pill {
+  font-weight: 700 !important;
+  letter-spacing: 0.2px;
+}
+.version-pill.version-updated {
+  background: rgba(52, 211, 153, 0.16) !important;
+  border-color: rgba(52, 211, 153, 0.55) !important;
+  color: #6ee7b7 !important;
+}
+.version-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.version-dismiss-btn {
+  background: rgba(52, 211, 153, 0.2);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  color: #ecfdf5;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.version-dismiss-btn:hover {
+  background: rgba(52, 211, 153, 0.35);
+}
