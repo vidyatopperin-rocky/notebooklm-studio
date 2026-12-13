@@ -3087,6 +3087,78 @@ const NLM_LANG_PACKS = {
     } finally { autoAiRunning = false; }
   }
 
+  // ---- Sirf Sab Download: bina rename ya prompt match kiye Studio ke saare items download karo ----
+  async function downloadOnlyAllFlow(opts) {
+    opts = opts || {};
+    if (isOperationActive()) return { success: false, busy: true, error: "AI Auto ya koi aur command pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
+    autoAiRunning = true;
+    autoAiStopRequested = false;
+    const state = {
+      mode: "download_only",
+      sentAt: Date.now(),
+      status: "downloading",
+      counts: { total: 0, checked: 0, downloaded: 0, skipped: 0, failed: 0 },
+      items: [],
+      error: "",
+      message: "",
+      updatedAt: Date.now()
+    };
+    const save = async (patch) => { Object.assign(state, patch, { updatedAt: Date.now() }); await saveAutoAiState(state); return state; };
+    try {
+      ensureStudioTabSelected();
+      await pause(350);
+      const listed = await listStudioArtifacts();
+      const allItems = Array.isArray(listed.items) ? listed.items : [];
+      state.counts.total = allItems.length;
+      await save({ status: "downloading" });
+      if (!allItems.length) {
+        const emptyMsg = "Studio mein download karne ke liye koi item nahi mila.";
+        await save({ status: "done", message: emptyMsg, error: "" });
+        return { success: true, action: "download_only_all", message: emptyMsg, data: state };
+      }
+      for (const item of allItems) {
+        if (autoAiStopRequested) {
+          const msg = "Sirf Sab Download user ne roka.";
+          await save({ status: "stopped", error: msg });
+          return { success: false, stopped: true, error: msg, data: state };
+        }
+        state.counts.checked++;
+        const itemTitle = item.title || "NotebookLM_Output";
+        await sendPrepareDownloadMessage(opts.downloadFolder || "", itemTitle, true);
+        await pause(200);
+        let dl = await clickDownloadButton(item.moreBtn || null, item.type, [itemTitle]);
+        if (!dl || !dl.ok) {
+          const opened = await openStudioArtifact(item);
+          if (opened && opened.ok) {
+            try {
+              if (item.type === "audio") {
+                await pauseAudioPlayback().catch(() => {});
+              }
+              dl = await clickDownloadButton(null, item.type, [itemTitle]);
+            } finally {
+              await closeArtifactDetail();
+              await pause(600);
+            }
+          }
+        }
+        if (dl && dl.ok) {
+          state.counts.downloaded++;
+          state.items.push({ title: itemTitle, type: item.type, result: "downloaded", location: dl.location });
+          await pause(1800);
+        } else {
+          await sendClearPendingDownloadMessage();
+          state.counts.failed++;
+          state.items.push({ title: itemTitle, type: item.type, result: "failed", reason: (dl && dl.error) || "Download nahi ho saka" });
+        }
+        await save({});
+      }
+      const c = state.counts;
+      const doneMsg = "Sirf Sab Download poora hua: " + c.downloaded + "/" + c.total + " download, " + c.failed + " fail.";
+      await save({ status: "done", message: doneMsg, error: "" });
+      return { success: true, action: "download_only_all", message: doneMsg, data: state };
+    } finally { autoAiRunning = false; }
+  }
+
   function isGeneratingActive() {
     const scope = findStudioContainerPassive() || document.querySelector("section.studio-panel, .studio-panel");
     if (!scope) return false;
@@ -3176,14 +3248,16 @@ const NLM_LANG_PACKS = {
               res = await renameDownloadFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { download: true, downloadFolder: msg.downloadFolder || "" });
             } else if (msg.mode === "rename_only") {
               res = await renameDownloadFlow(Array.isArray(msg.prompts) ? msg.prompts : [], { download: false });
-            } else if (msg.mode === "auto_ai" || msg.mode === "auto_ai_existing") {
+            } else if (msg.mode === "auto_ai" || msg.mode === "auto_ai_existing" || msg.mode === "download_only_all") {
               if (isOperationActive()) {
                 return { success: false, ok: false, busy: true, error: "AI Auto ya koi aur command pehle se chal raha hai — pehle usko rok do ya khatam hone do." };
               }
               const promptsArg = Array.isArray(msg.prompts) ? msg.prompts : [];
               const bgPromise = msg.mode === "auto_ai"
                 ? autoAiFlow(promptsArg, { batchStart: msg.batchStart, batchEnd: msg.batchEnd, sentNumbers: msg.sentNumbers, download: msg.download !== false, downloadFolder: msg.downloadFolder || "" })
-                : autoAiExistingFlow(promptsArg, { download: msg.download !== false, downloadFolder: msg.downloadFolder || "" });
+                : (msg.mode === "download_only_all"
+                  ? downloadOnlyAllFlow({ downloadFolder: msg.downloadFolder || "" })
+                  : autoAiExistingFlow(promptsArg, { download: msg.download !== false, downloadFolder: msg.downloadFolder || "" }));
               bgPromise.catch(async (err) => {
                 autoAiRunning = false;
                 try {
@@ -3200,11 +3274,13 @@ const NLM_LANG_PACKS = {
                 confirmed: true,
                 message: msg.mode === "auto_ai"
                   ? "AI Auto shuru ho gaya — progress auto_ai_status se track ho raha hai."
-                  : "Bane hue items wala pass shuru ho gaya — progress auto_ai_status se track ho raha hai."
+                  : (msg.mode === "download_only_all"
+                    ? "Sirf Sab Download shuru ho gaya — progress auto_ai_status se track ho raha hai."
+                    : "Bane hue items wala pass shuru ho gaya — progress auto_ai_status se track ho raha hai.")
               };
             } else if (msg.mode === "auto_ai_status") {
               let st = await loadAutoAiState();
-              if (!autoAiRunning && st && (st.running || st.status === "waiting" || st.status === "renaming")) {
+              if (!autoAiRunning && st && (st.running || st.status === "waiting" || st.status === "renaming" || st.status === "downloading")) {
                 st = Object.assign({}, st, {
                   running: false,
                   status: "interrupted",

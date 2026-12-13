@@ -460,6 +460,7 @@ function resetAllProgressState(opts = {}) {
   persistState(patch);
   renderAiAutoPanel();
   renderAiExistingPanel();
+  renderDownloadOnlyPanel();
   if (typeof renderResumeBanner === "function") renderResumeBanner();
 }
 
@@ -2027,10 +2028,17 @@ let aiExistingPollTimer = null;
 let aiExistingRunId = 0;
 let aiExistingStopPending = false;
 
+let downloadOnlyRunning = false;
+let downloadOnlySettled = false;
+let downloadOnlyPollTimer = null;
+let downloadOnlyRunId = 0;
+let downloadOnlyStopPending = false;
+
 function setupAiAutoControls() {
   document.getElementById("btn-ai-auto-start")?.addEventListener("click", () => window.startAiAutoFlow());
   document.getElementById("btn-ai-auto-stop")?.addEventListener("click", () => window.stopAiAutoFlow());
   document.getElementById("btn-ai-existing-start")?.addEventListener("click", () => window.startAiExistingFlow());
+  document.getElementById("btn-download-only-all")?.addEventListener("click", () => window.startDownloadOnlyAllFlow());
   const dlInp = document.getElementById("dl-folder-name");
   if (dlInp) {
     const storedFolder = localStorage.getItem("nlm_download_folder");
@@ -2071,14 +2079,17 @@ function setupAiAutoControls() {
 function syncBatchActionButtons() {
   const a = nlmState.aiAuto;
   const ex = nlmState.aiExisting;
-  const active = !!(batchRunning || aiAutoRunning || aiExistingRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming"));
+  const dlOnly = nlmState.downloadOnly;
+  const active = !!(batchRunning || aiAutoRunning || aiExistingRunning || downloadOnlyRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming") || (dlOnly && dlOnly.status === "downloading"));
   const startBtn = document.getElementById("btn-start-batch");
   const stopBtn = document.getElementById("btn-stop-batch");
   const exBtn = document.getElementById("btn-ai-existing-start");
+  const dlOnlyBtn = document.getElementById("btn-download-only-all");
   const aiStartBtn = document.getElementById("btn-ai-auto-start");
   const aiStopBtn = document.getElementById("btn-ai-auto-stop");
   if (startBtn) startBtn.disabled = active;
   if (exBtn) exBtn.disabled = active;
+  if (dlOnlyBtn) dlOnlyBtn.disabled = active;
   if (aiStartBtn) aiStartBtn.disabled = active;
   if (stopBtn) stopBtn.disabled = !active;
   if (aiStopBtn) aiStopBtn.disabled = !active;
@@ -2304,6 +2315,173 @@ function finalizeAiExisting(res, source) {
   updateGlobalStatus(msg, "error");
 }
 
+function renderDownloadOnlyPanel() {
+  syncBatchActionButtons();
+  const box = document.getElementById("download-only-status");
+  if (!box) return;
+  const cur = nlmState.downloadOnly;
+  if (!cur) { box.textContent = ""; return; }
+  const c = cur.counts || {};
+  const labels = {
+    downloading: "⬇️ Sirf Sab Download chal raha hai…",
+    done: "✅ Sirf Sab Download poora ho gaya",
+    stopped: "⏹ Sirf Sab Download roka gaya",
+    interrupted: "⚠️ Sirf Sab Download beech mein ruka",
+    error: "⚠️ Sirf Sab Download mein error aaya",
+    unknown: "❓ Status nahi mila"
+  };
+  box.textContent = (labels[cur.status] || cur.status || "") + " · kul: " + (c.total || 0) + " · check: " + (c.checked || 0) + " · download: " + (c.downloaded || 0) + " · fail: " + (c.failed || 0);
+}
+
+function stopDownloadOnlyPolling() {
+  downloadOnlyRunId += 1;
+  if (downloadOnlyPollTimer) { clearTimeout(downloadOnlyPollTimer); downloadOnlyPollTimer = null; }
+}
+
+function startDownloadOnlyPolling() {
+  stopDownloadOnlyPolling();
+  const myRunId = downloadOnlyRunId;
+  const tick = async () => {
+    if (!downloadOnlyRunning || myRunId !== downloadOnlyRunId) return;
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
+    if (!downloadOnlyRunning || myRunId !== downloadOnlyRunId) return;
+    const d = res && res.data;
+    if (d && d.status && d.mode === "download_only") {
+      const dl = nlmState.downloadOnly || {};
+      if (d.counts) dl.counts = d.counts;
+      if (Array.isArray(d.items)) dl.items = d.items;
+      dl.status = d.status;
+      nlmState.downloadOnly = dl;
+      persistState({ downloadOnly: dl });
+      renderDownloadOnlyPanel();
+      const isTerminal = ["done", "stopped", "error", "interrupted"].indexOf(d.status) >= 0 || (d.running === false && d.autoAiRunning === false);
+      if (isTerminal) {
+        finalizeDownloadOnly({ success: d.status === "done", error: d.error || "", data: d }, "poll");
+        return;
+      }
+    } else if (d && d.running === false && d.autoAiRunning === false) {
+      finalizeDownloadOnly({ success: d.status === "done", error: d.error || "", data: d }, "poll");
+      return;
+    }
+    if (!downloadOnlyRunning || myRunId !== downloadOnlyRunId) return;
+    downloadOnlyPollTimer = setTimeout(tick, 5000);
+  };
+  downloadOnlyPollTimer = setTimeout(tick, 3000);
+}
+
+function finalizeDownloadOnly(res, source) {
+  if (downloadOnlySettled) return;
+  if (source === "command" && res && res.error && /message port closed|channel closed/i.test(res.error)) {
+    addLog("⏳ Extension port band hua, lekin NotebookLM mein download jaari hai — status poll chal raha hai...", "ready");
+    return;
+  }
+  downloadOnlySettled = true;
+  downloadOnlyRunning = false;
+  downloadOnlyStopPending = false;
+  stopDownloadOnlyPolling();
+  const d = (res && res.data) || {};
+  const dl = nlmState.downloadOnly || {};
+  if (d.counts) dl.counts = d.counts;
+  if (Array.isArray(d.items)) dl.items = d.items;
+  if (d.status) dl.status = d.status;
+  nlmState.downloadOnly = dl;
+  persistState({ downloadOnly: dl });
+  renderDownloadOnlyPanel();
+  renderAiAutoPanel();
+  const c = dl.counts || {};
+  if (res && res.success) {
+    const msg = "⬇️ Sirf Sab Download poora: " + (c.downloaded || 0) + "/" + (c.total || 0) + " download, " + (c.failed || 0) + " fail.";
+    addLog(msg, "success");
+    updateGlobalStatus("✅ " + msg, "success");
+    return;
+  }
+  if (d.status === "stopped") {
+    addLog("⏹ Sirf Sab Download rok diya gaya.", "ready");
+    updateGlobalStatus("⏹ Sirf Sab Download rok diya gaya.", "ready");
+    return;
+  }
+  const msg = "⚠️ Sirf Sab Download poora nahi hua: " + ((res && res.error) || "unknown error");
+  addLog(msg + " (status: " + (d.status || "?") + ")", "error");
+  updateGlobalStatus(msg, "error");
+}
+
+window.startDownloadOnlyAllFlow = async function () {
+  if (aiAutoRunning || aiExistingRunning || downloadOnlyRunning || batchRunning) {
+    updateGlobalStatus("⏳ Pehle se ek kaam chal raha hai — khatam hone do ya Stop dabao.", "ready");
+    return;
+  }
+  const ok = confirm("⬇️ Studio ke saare bane hue items SIRF download karein?\n\n• Na rename hoga, na prompt match hoga, na kuch generate hoga.\n• NotebookLM Studio mein jitne bhi items bane hue hain, sab ek-ek karke download honge.\n• Stop dabane par beech mein ruk jayega.");
+  if (!ok) return;
+  nlmState.downloadOnly = {
+    enabled: true,
+    mode: "download_only",
+    status: "downloading",
+    counts: { total: 0, checked: 0, downloaded: 0, skipped: 0, failed: 0 },
+    items: [],
+    startedAt: Date.now()
+  };
+  downloadOnlyRunning = true;
+  downloadOnlySettled = false;
+  downloadOnlyStopPending = false;
+  persistState({ downloadOnly: nlmState.downloadOnly });
+  renderDownloadOnlyPanel();
+  renderAiAutoPanel();
+  updateGlobalStatus("⬇️ Sirf Sab Download chal raha hai...", "ready");
+  addLog("⬇️ Sirf Sab Download shuru: Studio ke saare items download ho rahe hain...", "ready");
+  startDownloadOnlyPolling();
+  flushDownloadFolderSync();
+  const res = await sendToBridge({ type: "NLM_COMMAND", mode: "download_only_all", downloadFolder: getDownloadFolderName(), focusTab: true }, COMMAND_TIMEOUT_MS);
+  const okStart = !!(res && (res.success || res.ok));
+  if (!okStart) {
+    finalizeDownloadOnly(res, "command");
+  } else if (!res.started && !res.running && res.data && ["done", "stopped", "error"].indexOf(res.data.status) >= 0) {
+    finalizeDownloadOnly(res, "command");
+  }
+};
+
+async function resumeDownloadOnlyAfterReload() {
+  const dl = nlmState.downloadOnly;
+  if (!dl || dl.status !== "downloading") return;
+  addLog("♻️ Dashboard reload hua — Sirf Sab Download ka status dobara check kar rahe hain...", "ready");
+  const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
+  const d = res && res.data;
+  if (d && d.status && d.mode === "download_only") {
+    if (d.counts) dl.counts = d.counts;
+    if (Array.isArray(d.items)) dl.items = d.items;
+    const stillRunning = !!(d.running !== false && d.autoAiRunning !== false && (d.status === "downloading" || d.autoAiRunning === true));
+    if (stillRunning) {
+      dl.status = d.status;
+      persistState({ downloadOnly: dl });
+      renderDownloadOnlyPanel();
+      renderAiAutoPanel();
+      downloadOnlyRunning = true;
+      downloadOnlySettled = false;
+      downloadOnlyStopPending = false;
+      startDownloadOnlyPolling();
+    } else {
+      dl.enabled = false;
+      dl.status = (d.status === "downloading") ? "stopped" : d.status;
+      downloadOnlyRunning = false;
+      downloadOnlySettled = true;
+      downloadOnlyStopPending = false;
+      stopDownloadOnlyPolling();
+      persistState({ downloadOnly: dl });
+      renderDownloadOnlyPanel();
+      renderAiAutoPanel();
+      addLog("⬇️ Sirf Sab Download ka aakhri status: " + dl.status + ".", "ready");
+    }
+  } else {
+    dl.enabled = false;
+    dl.status = "unknown";
+    downloadOnlyRunning = false;
+    downloadOnlySettled = true;
+    stopDownloadOnlyPolling();
+    persistState({ downloadOnly: dl });
+    renderDownloadOnlyPanel();
+    renderAiAutoPanel();
+  }
+}
+
 window.startAiExistingFlow = async function () {
   if (aiAutoRunning || aiExistingRunning || batchRunning) { updateGlobalStatus("⏳ Pehle se ek batch / AI Auto chal raha hai — khatam hone do ya Stop dabao.", "ready"); return; }
   const items = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim())
@@ -2472,6 +2650,28 @@ window.startAiAutoFlow = async function (opts) {
 };
 
 window.stopAiAutoFlow = async function () {
+  const dl = nlmState.downloadOnly;
+  if (downloadOnlyRunning || (dl && dl.status === "downloading")) {
+    if (downloadOnlyStopPending || !downloadOnlyRunning) {
+      downloadOnlyStopPending = false;
+      downloadOnlySettled = false;
+      finalizeDownloadOnly({ success: false, data: { status: "stopped", counts: dl?.counts } }, "force-stop");
+      return;
+    }
+    downloadOnlyStopPending = true;
+    if (dl) { dl.enabled = false; persistState({ downloadOnly: dl }); }
+    addLog("⏹ Sirf Sab Download rokne ka signal bheja — chal raha download khatam hote hi ruk jayega.", "ready");
+    updateGlobalStatus("⏹ Sirf Sab Download rok rahe hain...", "ready");
+    renderDownloadOnlyPanel();
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch((e) => ({ success: false, error: e?.message || "stop failed" }));
+    const d = (res && res.data) || res || {};
+    const notRunning = !res || !(res.success || res.ok) || (d.running === false && d.autoAiRunning !== true);
+    if (notRunning && !downloadOnlySettled) {
+      downloadOnlyStopPending = false;
+      finalizeDownloadOnly({ success: false, data: { status: "stopped", counts: d.counts || dl?.counts } }, "stop");
+    }
+    return;
+  }
   // v7.10.1: bane hue items wala pass chal raha ho to usi ko roko (shared auto_ai_stop signal).
   const ex = nlmState.aiExisting;
   if (aiExistingRunning || (ex && ex.status === "renaming")) {
@@ -3286,8 +3486,10 @@ async function initResumeState() {
   addLog("Dashboard ready.", "ready");
   renderAiAutoPanel();
   renderAiExistingPanel();
+  renderDownloadOnlyPanel();
   resumeAiAutoAfterReload();
   resumeAiExistingAfterReload();
+  resumeDownloadOnlyAfterReload();
 
   // pending auto-resume after a reload / browser restart
   if (set.autoResume && nlmState.status === "limit" && nlmState.resumeAtMs) {
