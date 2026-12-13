@@ -364,21 +364,40 @@ async function downloadsSearch(query) {
   });
 }
 
+let _lastServerPort = null;
+async function _probePort(port, path, options, timeoutMs) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const fetchOpts = Object.assign({}, options || {}, controller ? { signal: controller.signal } : {});
+    const resp = await fetch(`http://127.0.0.1:${port}${path}`, fetchOpts);
+    const data = await resp.json().catch(() => null);
+    if (data && typeof data === "object" && "ok" in data) {
+      _lastServerPort = port;
+      return { reached: true, ok: resp.ok && !!data.ok, status: resp.status, data };
+    }
+  } catch (e) {
+    // Port not listening or timed out
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return null;
+}
+
 async function fetchLocalServer(path, options, timeoutMs) {
-  for (let p = 8000; p <= 8009; p++) {
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-    try {
-      const fetchOpts = Object.assign({}, options || {}, controller ? { signal: controller.signal } : {});
-      const resp = await fetch(`http://127.0.0.1:${p}${path}`, fetchOpts);
-      const data = await resp.json().catch(() => null);
-      if (data && typeof data === "object" && "ok" in data) {
-        return { reached: true, ok: resp.ok && !!data.ok, status: resp.status, data };
-      }
-    } catch (e) {
-      // Port not listening, timed out, or non-server.py response; try next port
-    } finally {
-      if (timer) clearTimeout(timer);
+  if (_lastServerPort != null) {
+    const hit = await _probePort(_lastServerPort, path, options, timeoutMs);
+    if (hit) return hit;
+  }
+  const ports = [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008, 8009].filter((p) => p !== _lastServerPort);
+  if (path === "/api/ping") {
+    const results = await Promise.all(ports.map((p) => _probePort(p, path, options, timeoutMs)));
+    const found = results.find(Boolean);
+    if (found) return found;
+  } else {
+    for (const p of ports) {
+      const hit = await _probePort(p, path, options, timeoutMs);
+      if (hit) return hit;
     }
   }
   return { reached: false, ok: false, error: "Local server (server.py) not reachable on ports 8000-8009" };
@@ -440,6 +459,62 @@ function applySuggestedFilename(dl, item, pd, suggest) {
   try { suggest(); } catch (e) {}
 }
 
+async function executePendingMove(downloadId, moveSpec) {
+  if (!moveSpec) return;
+  const payload = typeof moveSpec === "string" ? { destDir: moveSpec } : moveSpec;
+  const destLabel = payload.destDir || payload.relFolder || "folder";
+  try {
+    const items = await downloadsSearch({ id: downloadId });
+    const src = items && items[0] && items[0].filename;
+    if (!src) {
+      await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed: could not resolve downloaded file path for id ${downloadId}` }]);
+      return;
+    }
+    const res = await fetchLocalServer("/api/move-download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ src, destDir: payload.destDir || "", relFolder: payload.relFolder || "", newName: payload.newName || "" })
+    }, 15000);
+    if (!res.ok) {
+      const errMsg = (res.data && res.data.error) || res.error || `HTTP ${res.status || "error"}`;
+      console.warn("Move download failed:", errMsg);
+      await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed (${src} -> ${destLabel}): ${errMsg}` }]);
+    }
+  } catch (e) {
+    const errMsg = (e && e.message) || String(e);
+    console.warn("Move download error:", errMsg);
+    await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download error: ${errMsg}` }]);
+  }
+}
+
+async function cleanupOriginalDownload(dl, itemId) {
+  if (itemId == null) return;
+  let wasComplete = false;
+  try {
+    const found = await downloadsSearch({ id: itemId });
+    wasComplete = !!(found && found[0] && found[0].state === "complete");
+  } catch (e) {}
+  if (!wasComplete) {
+    try { await dl.cancel(itemId); } catch (e) {}
+  } else if (dl.removeFile) {
+    try { await dl.removeFile(itemId); } catch (e) {}
+  }
+  try { await dl.erase({ id: itemId }); } catch (e) {}
+}
+
+function decodeFetchedBlobBytes(fetched) {
+  if (fetched && typeof fetched.base64 === "string" && fetched.base64.length > 0) {
+    const bin = atob(fetched.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  if (fetched && fetched.buffer) {
+    return new Uint8Array(fetched.buffer);
+  }
+  return null;
+}
+
 try {
   const dl = extApi && extApi.downloads;
   if (dl && dl.onDeterminingFilename) {
@@ -486,9 +561,15 @@ try {
         relFolder: pd.fullPath ? "" : (pd.folder || "NotebookLM_Outputs"),
         newName: pd.filename || ""
       };
-      const ping = await fetchLocalServer("/api/ping", { method: "GET" }, 350);
+      const ping = await fetchLocalServer("/api/ping", { method: "GET" }, 250);
       if (ping.ok && item.id != null) {
         await savePendingMove(item.id, moveSpec);
+        const cur = await downloadsSearch({ id: item.id });
+        if (cur && cur[0] && cur[0].state === "complete") {
+          const immediateSpec = await popPendingMove(item.id);
+          await executePendingMove(item.id, immediateSpec || moveSpec);
+          return;
+        }
         patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download queued for move -> ${moveSpec.destDir || ("Downloads/" + moveSpec.relFolder)}/${pd.filename}` }]).catch(() => {});
         return;
       }
@@ -497,8 +578,9 @@ try {
           const nlmTab = await findNotebookLMTab();
           if (nlmTab && nlmTab.id != null) {
             const fetched = await sendTabMessage(nlmTab.id, { type: "NLM_FETCH_BLOB", url: item.url });
-            if (fetched && fetched.ok && fetched.buffer) {
-              const blob = new Blob([fetched.buffer], { type: fetched.mime || item.mime || "application/octet-stream" });
+            const blobBytes = decodeFetchedBlobBytes(fetched);
+            if (fetched && fetched.ok && blobBytes) {
+              const blob = new Blob([blobBytes], { type: fetched.mime || item.mime || "application/octet-stream" });
               const objUrl = URL.createObjectURL(blob);
               const ext = inferExtension({ filename: item.filename, mime: fetched.mime || item.mime });
               const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
@@ -507,9 +589,8 @@ try {
                 requeuedDownloadUrls.delete(objUrl);
                 try { URL.revokeObjectURL(objUrl); } catch (e) {}
               }, 60000);
-              await dl.cancel(item.id);
-              try { await dl.erase({ id: item.id }); } catch (e) {}
               const newId = await dl.download({ url: objUrl, filename: target, conflictAction: "uniquify" });
+              await cleanupOriginalDownload(dl, item.id);
               if (pd.fullPath && newId != null) await savePendingMove(newId, pd.fullPath);
               patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download saved -> Downloads/${target}` }]).catch(() => {});
               return;
@@ -522,18 +603,22 @@ try {
       }
       let enrichedItem = item;
       if (!inferExtension(item) && item.id != null) {
-        await sleepMs(150);
-        const found = await downloadsSearch({ id: item.id });
-        if (found && found[0]) enrichedItem = found[0];
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await sleepMs(150);
+          const found = await downloadsSearch({ id: item.id });
+          if (found && found[0]) {
+            enrichedItem = found[0];
+            if (inferExtension(enrichedItem)) break;
+          }
+        }
       }
       const ext = inferExtension(enrichedItem);
       const target = (pd.folder ? `${pd.folder}/` : "") + `${pd.filename}${ext}`;
       try {
         requeuedDownloadUrls.add(item.url);
         setTimeout(() => requeuedDownloadUrls.delete(item.url), 15000);
-        await dl.cancel(item.id);
-        try { await dl.erase({ id: item.id }); } catch (e) {}
         const newId = await dl.download({ url: item.url, filename: target, conflictAction: "uniquify" });
+        await cleanupOriginalDownload(dl, item.id);
         if (pd.fullPath && newId != null) await savePendingMove(newId, pd.fullPath);
         patchState(null, [{ t: new Date().toISOString(), level: "info", text: `📁 Download saved -> Downloads/${target}` }]).catch(() => {});
       } catch (e) {
@@ -547,30 +632,7 @@ try {
       if (!delta || !delta.state || delta.state.current !== "complete") return;
       const moveSpec = await popPendingMove(delta.id);
       if (!moveSpec) return;
-      const payload = typeof moveSpec === "string" ? { destDir: moveSpec } : moveSpec;
-      const destLabel = payload.destDir || payload.relFolder || "folder";
-      try {
-        const items = await downloadsSearch({ id: delta.id });
-        const src = items && items[0] && items[0].filename;
-        if (!src) {
-          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed: could not resolve downloaded file path for id ${delta.id}` }]);
-          return;
-        }
-        const res = await fetchLocalServer("/api/move-download", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ src, destDir: payload.destDir || "", relFolder: payload.relFolder || "", newName: payload.newName || "" })
-        }, 15000);
-        if (!res.ok) {
-          const errMsg = (res.data && res.data.error) || res.error || `HTTP ${res.status || "error"}`;
-          console.warn("Move download failed:", errMsg);
-          await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download failed (${src} -> ${destLabel}): ${errMsg}` }]);
-        }
-      } catch (e) {
-        const errMsg = (e && e.message) || String(e);
-        console.warn("Move download error:", errMsg);
-        await patchState(null, [{ t: new Date().toISOString(), level: "error", text: `Move download error: ${errMsg}` }]);
-      }
+      await executePendingMove(delta.id, moveSpec);
     });
   }
 } catch (e) {}

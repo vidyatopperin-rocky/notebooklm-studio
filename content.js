@@ -1935,6 +1935,41 @@ const NLM_LANG_PACKS = {
     } catch (e) {}
     return { ok: true };
   }
+  async function commitArtifactTitle(newTitle) {
+    const f = findArtifactTitleField();
+    if (!f) return { ok: false, error: "Artifact title field nahi mila — Short ka detail panel khula hai na, check karo." };
+    try { f.focus(); } catch (e) {}
+    await pause(80);
+    try {
+      if (f.isContentEditable) {
+        try { window.getSelection()?.selectAllChildren(f); } catch (e) {}
+        if (!document.execCommand("insertText", false, newTitle)) { f.textContent = newTitle; }
+        f.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      } else {
+        const proto = f.tagName === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value");
+        try { f.setSelectionRange(0, (f.value || "").length); } catch (e) {}
+        if (setter && setter.set) setter.set.call(f, newTitle); else f.value = newTitle;
+        try { f.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: newTitle })); } catch (e) { f.dispatchEvent(new Event("input", { bubbles: true })); }
+        f.dispatchEvent(new Event("change", { bubbles: true }));
+        await pause(180);
+        f.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        f.dispatchEvent(new KeyboardEvent("keypress", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        f.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
+        const frm = f.closest("form");
+        if (frm) {
+          try { frm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); } catch (e) {}
+        }
+      }
+    } catch (e) { return { ok: false, error: "Title likhte waqt error: " + (e.message || e) }; }
+    await pause(220);
+    try {
+      f.blur();
+      f.dispatchEvent(new FocusEvent("blur", { bubbles: false }));
+      f.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    } catch (e) {}
+    return { ok: true };
+  }
   // v7.10.0: dialog button se prompt padhna — readPromptFromDetail aur audio menu fallback dono use karte hain.
   async function readPromptFromDialogButton(btn) {
     selectElementCleanly(btn);
@@ -2162,7 +2197,7 @@ const NLM_LANG_PACKS = {
     if (saveBtn && !isElementDisabled(saveBtn)) selectElementCleanly(saveBtn);
     else inp.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true }));
     try { inp.blur(); } catch (e) {}
-    await pause(1200);
+    await pause(2200);
     await closeActiveDialogIfOpen();
     await pause(300);
     if (findArtifactTitleField() && readArtifactTitle() !== newTitle && !findRowMoreButtonByTitles([newTitle])) {
@@ -2325,10 +2360,25 @@ const NLM_LANG_PACKS = {
       const newTitle = formatShortArtifactTitle(match, effectiveType);
       let renamed = (oldTitle === newTitle);
       if (!renamed) {
-        const set = setArtifactTitle(newTitle);
+        const hadOldRowInList = !!(oldTitle && findRowMoreButtonByTitles([oldTitle], effectiveType));
+        const set = await commitArtifactTitle(newTitle);
         if (set.ok) {
-          await pause(1500);
-          renamed = readArtifactTitle() === newTitle;
+          // Wait for NotebookLM's backend save RPC + Studio list update so Download gets the new name
+          const minSettleMs = 2500;
+          const maxWaitMs = 5500;
+          const startWait = Date.now();
+          let listConfirmed = !hadOldRowInList;
+          while (Date.now() - startWait < maxWaitMs) {
+            await pause(500);
+            const curTitle = readArtifactTitle();
+            if (hadOldRowInList && findRowMoreButtonByTitles([newTitle], effectiveType)) {
+              listConfirmed = true;
+            }
+            if (curTitle === newTitle && listConfirmed && (Date.now() - startWait >= minSettleMs)) {
+              break;
+            }
+          }
+          renamed = (readArtifactTitle() === newTitle);
         }
         if (!renamed) {
           const fallbackMore = (opts.moreBtn && isVisible(opts.moreBtn))
@@ -2336,7 +2386,10 @@ const NLM_LANG_PACKS = {
             : (findRowMoreButtonByTitles([oldTitle, newTitle], effectiveType) || (initialMore && isVisible(initialMore) ? initialMore : null) || findDetailMoreButton());
           if (fallbackMore) {
             const viaMenu = await renameViaMoreMenu(fallbackMore, newTitle);
-            if (viaMenu.ok) renamed = true;
+            if (viaMenu.ok) {
+              await pause(1500);
+              renamed = true;
+            }
           }
         }
         if (!renamed) {
@@ -3069,7 +3122,13 @@ const NLM_LANG_PACKS = {
               const resp = await fetch(msg.url);
               const blob = await resp.blob();
               const buf = await blob.arrayBuffer();
-              return { ok: true, mime: blob.type || "", buffer: buf };
+              const bytes = new Uint8Array(buf);
+              let bin = "";
+              const chunk = 0x8000;
+              for (let i = 0; i < bytes.length; i += chunk) {
+                bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+              }
+              return { ok: true, mime: blob.type || "", base64: btoa(bin) };
             } catch (e) {
               return { ok: false, error: (e && e.message) || String(e) };
             }

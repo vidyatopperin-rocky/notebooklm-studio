@@ -1641,13 +1641,23 @@ function parseRawShortsText(text) {
   const matches = [];
   let m;
   while ((m = sectionRegex.exec(mainText)) !== null) {
-    matches.push({
+    const candidate = {
       matchStart: m.index,
       matchEnd: m.index + m[0].length,
       kind: m[1] || 'Ep',
       num: parseInt(m[2], 10),
       rawTitle: m[3] ? m[3].trim() : ''
-    });
+    };
+    const prev = matches.length > 0 ? matches[matches.length - 1] : null;
+    if (
+      prev &&
+      candidate.num === prev.num &&
+      candidate.kind.toLowerCase() === prev.kind.toLowerCase()
+    ) {
+      // Skip duplicate inner header (e.g. "Episode 1: ..." repeated inside "Customise Prompt:")
+      continue;
+    }
+    matches.push(candidate);
   }
 
   if (matches.length > 0) {
