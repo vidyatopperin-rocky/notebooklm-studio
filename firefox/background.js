@@ -143,7 +143,7 @@ async function sendTabMessage(tabId, payload) {
     if (isFirefoxBrowser && browser.tabs && browser.tabs.sendMessage) {
       try {
         const res = await browser.tabs.sendMessage(tabId, payload);
-        return res || { success: true };
+        return res || { success: false, error: "No response from NotebookLM content script." };
       } catch (e) {
         const msg = (e && e.message) ? e.message : String(e);
         if (msg.includes("Receiving end does not exist") && attempt === 1) {
@@ -164,7 +164,7 @@ async function sendTabMessage(tabId, payload) {
             if (chrome.runtime.lastError) {
               resolve({ success: false, error: chrome.runtime.lastError.message });
             } else {
-              resolve(response || { success: true });
+              resolve(response || { success: false, error: "No response from NotebookLM content script." });
             }
           });
         } catch (err) {
@@ -288,6 +288,15 @@ function inferExtension(item) {
   if (mime.includes("ogg")) return ".ogg";
   if (mime.includes("png")) return ".png";
   if (mime.includes("pdf")) return ".pdf";
+  if (mime.startsWith("video/")) return ".mp4";
+  if (mime.startsWith("audio/")) return ".mp3";
+  try {
+    if (item && item.url) {
+      const p = new URL(item.url).pathname || "";
+      const um = p.match(/(\.(?:mp4|webm|wav|mp3|m4a|aac|ogg|png|pdf))$/i);
+      if (um) return um[1].toLowerCase();
+    }
+  } catch (e) {}
   return "";
 }
 
@@ -901,7 +910,7 @@ function handleForwardMessage(payload, sendResponse, sender) {
           }
         }
         {
-          const result = resp || { success: true };
+          const result = resp || { success: false, error: "No response from NotebookLM content script." };
           try { sendResponse(result); } catch (e) {}
           resolve(result);
         }

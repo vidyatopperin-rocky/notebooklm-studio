@@ -265,6 +265,7 @@ let nlmState = {
   lastMessage: "",
   aiAuto: null,   // v7.10.0: AI Auto batch record {enabled, batchStart, batchEnd, sentNumbers, sentAt, status, counts, items, nextResumeAt, quotaError}
   aiExisting: null,   // v7.10.1: bane hue items ka record {enabled, mode:"existing", status, counts, items, startedAt}
+  recheck: null,   // Re-check existing items record {enabled, mode:"recheck_existing", filterTypes, download, status, counts, items, startedAt}
   settings: { allowLater: false, focusTab: true, autoResume: false, waitFinish: false, autoRenameDownload: false },
   log: [],
   updatedAt: 0
@@ -340,12 +341,12 @@ function loadShortsData() {
   try {
     const saved = localStorage.getItem("vt_user_shorts");
     if (saved !== null) {
-      allShorts = JSON.parse(saved);
+      allShorts = dedupeShortNumbers(JSON.parse(saved));
       return;
     }
   } catch (e) {}
 
-  allShorts = Array.isArray(window.DEFAULT_SHORTS) ? [...window.DEFAULT_SHORTS] : [];
+  allShorts = dedupeShortNumbers(Array.isArray(window.DEFAULT_SHORTS) ? [...window.DEFAULT_SHORTS] : []);
   saveShortsData();
 }
 
@@ -398,7 +399,7 @@ window.toggleCardDownloaded = function (num) {
 
 function clearDownloadFlagInAiItems(num) {
   let stateChanged = false;
-  [nlmState.aiAuto, nlmState.aiExisting].forEach((rec) => {
+  [nlmState.aiAuto, nlmState.aiExisting, nlmState.recheck].forEach((rec) => {
     if (!rec || !Array.isArray(rec.items)) return;
     rec.items.forEach((it) => {
       if (it && Number(it.number) === num && (it.download || it.downloadLocation)) {
@@ -451,6 +452,10 @@ function resetAllProgressState(opts = {}) {
     nlmState.aiExisting = null;
     patch.aiExisting = null;
   }
+  if (!recheckRunning) {
+    nlmState.recheck = null;
+    patch.recheck = null;
+  }
   if (opts.clearResume) {
     nlmState.status = "idle";
     nlmState.resumeFromPoint = null;
@@ -461,6 +466,7 @@ function resetAllProgressState(opts = {}) {
   renderAiAutoPanel();
   renderAiExistingPanel();
   renderDownloadOnlyPanel();
+  renderRecheckPanel();
   if (typeof renderResumeBanner === "function") renderResumeBanner();
 }
 
@@ -479,6 +485,7 @@ function clearProgressForRemovedCards(removedCards) {
   if (aiDirty) {
     patch.aiAuto = nlmState.aiAuto;
     patch.aiExisting = nlmState.aiExisting;
+    patch.recheck = nlmState.recheck;
   }
   persistState(patch);
 }
@@ -494,11 +501,13 @@ function syncDownloadedFromAiItems(items) {
     if (didDownload) {
       const n = Number(e.number);
       const itemType = e.type && e.type !== "unknown" ? String(e.type).toLowerCase() : "";
-      const matchesCard = !isNaN(n) && allShorts.some((s) => s.number === n && (!itemType || typeOf(s) === itemType));
-      if (matchesCard && !downloadedPoints.has(n)) {
-        downloadedPoints.add(n);
+      const matchedCard = !isNaN(n)
+        ? allShorts.find((s) => (s.number === n || Number(s.label) === n) && (!itemType || typeOf(s) === itemType))
+        : null;
+      if (matchedCard && !downloadedPoints.has(matchedCard.number)) {
+        downloadedPoints.add(matchedCard.number);
         changed = true;
-        const card = document.getElementById(`short-card-${n}`);
+        const card = document.getElementById(`short-card-${matchedCard.number}`);
         if (card) {
           card.classList.add("downloaded");
           const cb = card.querySelector(".dl-checkbox");
@@ -829,6 +838,7 @@ function importPromptsFromJson(file) {
         alert("⚠️ Invalid backup JSON file! Isme prompts nahi mile.");
         return;
       }
+      allShorts = dedupeShortNumbers(allShorts);
       saveShortsData();
       renderAllShortsCards();
       updateGlobalStatus(`✓ ${allShorts.length} prompts JSON file se successfully load ho gaye!`, "success");
@@ -916,18 +926,18 @@ window.sendSingleShort = async function (num) {
 
   if (card) card.classList.remove("running");
 
-  if (res && res.success) {
+  if (isVerifiedGenerationSuccess(res)) {
     markOutputDone(num, outId);
     persistState({ lastDonePoint: num, lastMessage: `P${num} sent` });
-    if (res.confirmed === false) {
-      updateGlobalStatus(`⚠️ Point ${num}: Generate click ho gaya par dialog band hone ka confirmation nahi mila - NotebookLM Studio mein check kar lein.`, "ready");
-    } else if (res.action === "later") {
+    if (res.action === "later") {
       updateGlobalStatus(`⏳ Limit reached: Point ${num} ke liye 'Generate later' daba kar queue kiya!`, "success");
     } else {
       updateGlobalStatus(`✓ Point ${num}: Successfully Generate ho gaya!`, "success");
     }
   } else {
-    const errStr = res?.error || "Could not generate on NotebookLM";
+    const errStr = (res && res.success && res.confirmed === false)
+      ? (res.error || "Generation start confirm nahi hua — Studio mein check karein (card tick nahi kiya gaya).")
+      : (res?.error || "Could not generate on NotebookLM");
     updateGlobalStatus(`⚠️ Point ${num} Error: ${errStr}`, "error");
     if (isQuotaError(res, errStr)) {
       handleLimitHit(num, errStr, false);
@@ -1176,9 +1186,13 @@ function sliceEpisodesFromMarkers(rawText, items) {
     const nextStart = (i + 1 < located.length) ? located[i + 1].startIdx : text.length;
     const prompt = text.substring(cur.startIdx, nextStart).trim();
     if (!prompt) continue;
+    const headingStr = String(cur.item.unique_heading || cur.item.title || "");
+    const headingNumMatch = headingStr.match(/\b(?:Episode|Short|Point|Prompt|Topic)[ \t]*#?[ \t]*(\d+)\b/i);
+    const parsedNum = parseInt(cur.item.number, 10);
+    const resolvedNum = headingNumMatch ? parseInt(headingNumMatch[1], 10) : (!isNaN(parsedNum) && parsedNum > 0 ? parsedNum : (results.length + 1));
     results.push({
-      number: cur.item.number || (results.length + 1),
-      title: cur.item.title || cur.item.unique_heading || `Item ${results.length + 1}`,
+      number: resolvedNum,
+      title: cur.item.title || cur.item.unique_heading || `Item ${resolvedNum}`,
       prompt: prompt
     });
   }
@@ -1631,7 +1645,9 @@ function parseRawShortsText(text) {
   let shortCount = 0; while (shortRegex.exec(mainText) !== null) shortCount++;
 
   let sectionRegex;
-  if (epCount >= 2) {
+  if (epCount >= 2 && shortCount >= 2) {
+    sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode|Short)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
+  } else if (epCount >= 2) {
     sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Episode)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
   } else if (shortCount >= 2) {
     sectionRegex = /(?:^|\n)[ \t]*(?:#+[ \t]*)?(?:[^\w\s]{1,3}[ \t]*)?(Short)[ \t]*#?[ \t]*(\d+)[ \t]*(?::|[\-\u2013\u2014](?!\d))[ \t]*([^\r\n]*)/gi;
@@ -1642,6 +1658,12 @@ function parseRawShortsText(text) {
   const matches = [];
   let m;
   while ((m = sectionRegex.exec(mainText)) !== null) {
+    const beforeCandidate = mainText.substring(0, m.index);
+    const fenceCount = (beforeCandidate.match(/```/g) || []).length;
+    if (fenceCount % 2 === 1) {
+      // Inside a fenced code block — ignore inner headings
+      continue;
+    }
     const candidate = {
       matchStart: m.index,
       matchEnd: m.index + m[0].length,
@@ -1655,7 +1677,13 @@ function parseRawShortsText(text) {
       candidate.num === prev.num &&
       candidate.kind.toLowerCase() === prev.kind.toLowerCase()
     ) {
-      // Skip duplicate inner header (e.g. "Episode 1: ..." repeated inside "Customise Prompt:")
+      const between = mainText.substring(prev.matchEnd, candidate.matchStart);
+      if (/Customi[sz]ed?[ \t]+(?:Prompt|Topic)/i.test(between)) {
+        // Skip duplicate inner header (e.g. "Episode 1: ..." repeated inside "Customise Prompt:")
+        continue;
+      }
+      // Previous match was likely an inline teaser/cross-reference before the real header
+      matches[matches.length - 1] = candidate;
       continue;
     }
     matches.push(candidate);
@@ -1781,6 +1809,30 @@ function parseRawShortsText(text) {
   }
 
   return results;
+}
+
+function dedupeShortNumbers(list) {
+  if (!Array.isArray(list)) return [];
+  const used = new Set();
+  let maxN = list.reduce((a, s) => Math.max(a, Number(s && s.number) || 0), 0);
+  list.forEach((p) => {
+    if (!p || typeof p !== "object") return;
+    const orig = parseInt(p.number, 10);
+    if (!isNaN(orig) && orig > 0 && !used.has(orig)) {
+      p.number = orig;
+      if (p.label === undefined || p.label === null || p.label === "") p.label = orig;
+      used.add(orig);
+      if (orig > maxN) maxN = orig;
+    } else {
+      if (p.label === undefined || p.label === null || p.label === "") {
+        p.label = (!isNaN(orig) && orig > 0) ? orig : (maxN + 1);
+      }
+      maxN += 1;
+      p.number = maxN;
+      used.add(maxN);
+    }
+  });
+  return list;
 }
 
 function assignSplitNumbers(parsed) {
@@ -1967,14 +2019,29 @@ function setManualRenameStatus(msg, cls = "ready") {
   if (el) el.textContent = msg;
   updateGlobalStatus(msg, cls);
 }
+function getPromptArtifactNumber(s) {
+  const lbl = Number(s && s.label);
+  if (s && s.label !== undefined && s.label !== null && !isNaN(lbl) && lbl > 0) return lbl;
+  return s ? s.number : undefined;
+}
+function buildPromptPayloadItem(s) {
+  return {
+    number: getPromptArtifactNumber(s),
+    cardNumber: s.number,
+    title: s.title,
+    prompt: String(s.prompt || ""),
+    types: outputsOf(s)
+  };
+}
+
 window.renameDownloadCurrentShort = async function (download) {
   if (renameDownloadRunning) { setManualRenameStatus("⏳ Rename + Download abhi chal raha hai...", "ready"); return; }
-  if (batchRunning || aiAutoRunning || aiExistingRunning || commandInFlight) {
+  if (batchRunning || aiAutoRunning || aiExistingRunning || downloadOnlyRunning || recheckRunning || commandInFlight) {
     setManualRenameStatus("⏳ Pehle se ek batch / command chal raha hai — uske khatam hone ke baad try karein.", "error");
     return;
   }
   if (!allShorts || !allShorts.length) { setManualRenameStatus("⚠️ Dashboard mein koi prompt nahi hai — pehle prompts paste/load karo.", "error"); return; }
-  const prompts = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt).slice(0, 3000) }));
+  const prompts = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map(buildPromptPayloadItem);
   if (!prompts.length) { setManualRenameStatus("⚠️ Kisi bhi card mein prompt text nahi hai.", "error"); return; }
   const modeLabel = download === false ? "Sirf Rename" : "Rename + Download";
   renameDownloadRunning = true;
@@ -2034,11 +2101,19 @@ let downloadOnlyPollTimer = null;
 let downloadOnlyRunId = 0;
 let downloadOnlyStopPending = false;
 
+let recheckRunning = false;
+let recheckSettled = false;
+let recheckPollTimer = null;
+let recheckRunId = 0;
+let recheckStopPending = false;
+
 function setupAiAutoControls() {
   document.getElementById("btn-ai-auto-start")?.addEventListener("click", () => window.startAiAutoFlow());
   document.getElementById("btn-ai-auto-stop")?.addEventListener("click", () => window.stopAiAutoFlow());
   document.getElementById("btn-ai-existing-start")?.addEventListener("click", () => window.startAiExistingFlow());
   document.getElementById("btn-download-only-all")?.addEventListener("click", () => window.startDownloadOnlyAllFlow());
+  document.getElementById("btn-recheck-start")?.addEventListener("click", () => window.startRecheckFlow());
+  document.getElementById("btn-recheck-stop")?.addEventListener("click", () => window.stopAiAutoFlow());
   const dlInp = document.getElementById("dl-folder-name");
   if (dlInp) {
     const storedFolder = localStorage.getItem("nlm_download_folder");
@@ -2080,19 +2155,24 @@ function syncBatchActionButtons() {
   const a = nlmState.aiAuto;
   const ex = nlmState.aiExisting;
   const dlOnly = nlmState.downloadOnly;
-  const active = !!(batchRunning || aiAutoRunning || aiExistingRunning || downloadOnlyRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming") || (dlOnly && dlOnly.status === "downloading"));
+  const rc = nlmState.recheck;
+  const active = !!(batchRunning || aiAutoRunning || aiExistingRunning || downloadOnlyRunning || recheckRunning || (a && ["waiting", "renaming", "sending"].indexOf(a.status) >= 0) || (ex && ex.status === "renaming") || (dlOnly && dlOnly.status === "downloading") || (rc && rc.status === "renaming"));
   const startBtn = document.getElementById("btn-start-batch");
   const stopBtn = document.getElementById("btn-stop-batch");
   const exBtn = document.getElementById("btn-ai-existing-start");
   const dlOnlyBtn = document.getElementById("btn-download-only-all");
   const aiStartBtn = document.getElementById("btn-ai-auto-start");
   const aiStopBtn = document.getElementById("btn-ai-auto-stop");
+  const recheckStartBtn = document.getElementById("btn-recheck-start");
+  const recheckStopBtn = document.getElementById("btn-recheck-stop");
   if (startBtn) startBtn.disabled = active;
   if (exBtn) exBtn.disabled = active;
   if (dlOnlyBtn) dlOnlyBtn.disabled = active;
   if (aiStartBtn) aiStartBtn.disabled = active;
+  if (recheckStartBtn) recheckStartBtn.disabled = active;
   if (stopBtn) stopBtn.disabled = !active;
   if (aiStopBtn) aiStopBtn.disabled = !active;
+  if (recheckStopBtn) recheckStopBtn.disabled = !active;
 }
 
 function renderAiAutoPanel() {
@@ -2483,9 +2563,8 @@ async function resumeDownloadOnlyAfterReload() {
 }
 
 window.startAiExistingFlow = async function () {
-  if (aiAutoRunning || aiExistingRunning || batchRunning) { updateGlobalStatus("⏳ Pehle se ek batch / AI Auto chal raha hai — khatam hone do ya Stop dabao.", "ready"); return; }
-  const items = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim())
-    .map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt || "").slice(0, 3000), types: outputsOf(s) }));
+  if (aiAutoRunning || aiExistingRunning || downloadOnlyRunning || recheckRunning || batchRunning) { updateGlobalStatus("⏳ Pehle se ek batch / AI Auto chal raha hai — khatam hone do ya Stop dabao.", "ready"); return; }
+  const items = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map(buildPromptPayloadItem);
   if (!items.length) {
     alert("⚠️ Dashboard mein koi prompt nahi hai.\n\nPehle prompts paste karo, phir dobara chalao.");
     return;
@@ -2555,17 +2634,253 @@ async function resumeAiExistingAfterReload() {
   }
 }
 
+// ================= Re-check Existing Items (Title Verification & Fix) =================
+function getRecheckSelectedTypes() {
+  const checked = document.querySelector('input[name="recheck-type"]:checked');
+  const val = checked ? checked.value : "both";
+  if (val === "audio") return ["audio"];
+  if (val === "video") return ["video"];
+  return ["audio", "video"];
+}
+
+function getRecheckTypeLabel(filterTypes) {
+  if (!Array.isArray(filterTypes) || filterTypes.length === 2) return "Both (Audio + Shorts)";
+  return filterTypes[0] === "audio" ? "Audio (Episode) only" : "Shorts (Video) only";
+}
+
+function renderRecheckPanel() {
+  syncBatchActionButtons();
+  const box = document.getElementById("recheck-status");
+  const grid = document.getElementById("recheck-results-grid");
+  const cur = nlmState.recheck;
+  if (!cur) {
+    if (box) box.textContent = "";
+    if (grid) grid.style.display = "none";
+    return;
+  }
+  const c = cur.counts || {};
+  const labels = {
+    renaming: "🔍 Re-check chal raha hai…",
+    done: "✅ Re-check poora ho gaya",
+    stopped: "⏹ Re-check roka gaya",
+    quota: "🛑 Limit khatam — Re-check ruka",
+    "no-prompts": "⚠️ Dashboard mein koi matching prompt nahi",
+    unknown: "❓ Status nahi mila"
+  };
+  const typeLbl = getRecheckTypeLabel(cur.filterTypes);
+  const dlLbl = cur.download ? "Rename + Download" : "Sirf Rename";
+  if (box) {
+    box.textContent = (labels[cur.status] || cur.status || "") + " · " + typeLbl + " · " + dlLbl + " · prompts: " + (c.sent || 0);
+  }
+  if (grid) {
+    grid.style.display = "flex";
+    const setStat = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val || 0); };
+    setStat("recheck-stat-checked", c.checked);
+    setStat("recheck-stat-renamed", c.renamed);
+    setStat("recheck-stat-done", c.done);
+    setStat("recheck-stat-downloaded", c.downloaded);
+    setStat("recheck-stat-skipped", c.skipped);
+    setStat("recheck-stat-failed", c.failed);
+  }
+}
+
+function stopRecheckPolling() {
+  recheckRunId += 1;
+  if (recheckPollTimer) { clearTimeout(recheckPollTimer); recheckPollTimer = null; }
+}
+
+function startRecheckPolling() {
+  stopRecheckPolling();
+  const myRunId = recheckRunId;
+  const tick = async () => {
+    if (!recheckRunning || myRunId !== recheckRunId) return;
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
+    if (!recheckRunning || myRunId !== recheckRunId) return;
+    const d = res && res.data;
+    if (d && d.status && (!d.mode || d.mode === "recheck_existing")) {
+      const rc = nlmState.recheck || {};
+      if (d.counts) rc.counts = d.counts;
+      if (Array.isArray(d.items)) { rc.items = d.items; syncDownloadedFromAiItems(d.items); }
+      rc.status = d.status;
+      nlmState.recheck = rc;
+      persistState({ recheck: rc });
+      renderRecheckPanel();
+      const isTerminal = ["done", "stopped", "quota", "no-prompts"].indexOf(d.status) >= 0 || (d.running === false && d.autoAiRunning === false);
+      if (isTerminal) {
+        finalizeRecheck({ success: d.status === "done", quotaExhausted: d.status === "quota", error: d.quotaError || d.error || "", data: d }, "poll");
+        return;
+      }
+    } else if (d && d.running === false && d.autoAiRunning === false) {
+      finalizeRecheck({ success: d.status === "done", quotaExhausted: d.status === "quota", error: d.quotaError || d.error || "", data: d }, "poll");
+      return;
+    }
+    if (!recheckRunning || myRunId !== recheckRunId) return;
+    recheckPollTimer = setTimeout(tick, 10000);
+  };
+  recheckPollTimer = setTimeout(tick, 4000);
+}
+
+function finalizeRecheck(res, source) {
+  if (recheckSettled) return;
+  if (source === "command" && res && res.error && /message port closed|channel closed/i.test(res.error)) {
+    addLog("⏳ Extension port band hua, lekin NotebookLM mein Re-check jaari hai — status poll chal raha hai...", "ready");
+    return;
+  }
+  recheckSettled = true;
+  recheckRunning = false;
+  recheckStopPending = false;
+  stopRecheckPolling();
+  const d = (res && res.data) || {};
+  const rc = nlmState.recheck || {};
+  if (d.counts) rc.counts = d.counts;
+  if (Array.isArray(d.items)) { rc.items = d.items; syncDownloadedFromAiItems(d.items); }
+  if (d.status) rc.status = d.status;
+  if (d.quotaError) rc.quotaError = d.quotaError;
+  nlmState.recheck = rc;
+  persistState({ recheck: rc });
+  renderRecheckPanel();
+  renderAiAutoPanel();
+  const c = rc.counts || {};
+  if (res && res.success) {
+    const msg = "🔍 Re-check poora: " + (c.checked || 0) + " check, " + (c.renamed || 0) + " fixed/renamed, " + (c.done || 0) + " already ok, " + (c.downloaded || 0) + " download, " + (c.skipped || 0) + " skip, " + (c.failed || 0) + " fail.";
+    addLog(msg, "success");
+    updateGlobalStatus("✅ " + msg, "success");
+    return;
+  }
+  if (d.status === "quota" || (res && res.quotaExhausted)) {
+    addLog("🛑 Re-check: limit aayi (" + ((res && res.error) || d.quotaError || "AI usage limit reached.") + ") — pass ruka.", "error");
+    updateGlobalStatus("🛑 Re-check: limit aayi — pass ruka.", "error");
+    return;
+  }
+  if (d.status === "stopped") {
+    addLog("⏹ Re-check rok diya gaya.", "ready");
+    updateGlobalStatus("⏹ Re-check rok diya gaya.", "ready");
+    return;
+  }
+  if (res && res.timedOut) {
+    addLog("⌛ Re-check: NotebookLM se jawab nahi aaya (timeout) — progress extension mein save hai.", "error");
+    updateGlobalStatus("⌛ Re-check: jawab nahi aaya (timeout).", "error");
+    return;
+  }
+  const msg = "⚠️ Re-check poora nahi hua: " + ((res && res.error) || "unknown error");
+  addLog(msg + " (status: " + (d.status || "?") + ")", "error");
+  updateGlobalStatus(msg, "error");
+}
+
+window.startRecheckFlow = async function () {
+  if (aiAutoRunning || aiExistingRunning || downloadOnlyRunning || recheckRunning || batchRunning) {
+    updateGlobalStatus("⏳ Pehle se ek batch / command chal raha hai — khatam hone do ya Stop dabao.", "ready");
+    return;
+  }
+  const items = allShorts.filter((s) => s && s.prompt && String(s.prompt).trim()).map(buildPromptPayloadItem);
+  if (!items.length) {
+    alert("⚠️ Dashboard mein koi prompt nahi hai.\n\nPehle prompts paste karo, phir Re-check chalao.");
+    return;
+  }
+  const filterTypes = getRecheckSelectedTypes();
+  const download = !!document.getElementById("opt-recheck-download")?.checked;
+  const typeLbl = getRecheckTypeLabel(filterTypes);
+  const modeLbl = download ? "Rename + Download" : "Sirf Rename (bina download)";
+  const ok = confirm(
+    `🔍 Re-check & Fix Titles chalayein?\n\n` +
+    `• Type: ${typeLbl}\n` +
+    `• Action: ${modeLbl}\n` +
+    `• Prompts: ${items.length}\n\n` +
+    `Ye pehle se Shorts-N / Episode-N naam wale items ko bhi dubara khol kar unka prompt check karega, aur agar galat title mila (jaise 48 par 49) to sahi title se rename${download ? " + download" : ""} karega.`
+  );
+  if (!ok) return;
+  nlmState.recheck = {
+    enabled: true,
+    mode: "recheck_existing",
+    filterTypes,
+    download,
+    status: "renaming",
+    counts: { sent: items.length, checked: 0, renamed: 0, downloaded: 0, done: 0, skipped: 0, failed: 0 },
+    items: [],
+    startedAt: Date.now()
+  };
+  recheckRunning = true;
+  recheckSettled = false;
+  recheckStopPending = false;
+  persistState({ recheck: nlmState.recheck });
+  renderRecheckPanel();
+  renderAiAutoPanel();
+  updateGlobalStatus(`🔍 Re-check chal raha hai (${typeLbl} · ${modeLbl})...`, "ready");
+  addLog(`🔍 Re-check shuru (${typeLbl} · ${modeLbl}) — ${items.length} prompts se verify ho raha hai.`, "ready");
+  startRecheckPolling();
+  if (download) flushDownloadFolderSync();
+  const res = await sendToBridge({
+    type: "NLM_COMMAND",
+    mode: "recheck_existing",
+    prompts: items,
+    filterTypes,
+    download,
+    downloadFolder: getDownloadFolderName(),
+    focusTab: true
+  }, COMMAND_TIMEOUT_MS);
+  const okStart = !!(res && (res.success || res.ok));
+  if (!okStart) {
+    finalizeRecheck(res, "command");
+  } else if (!res.started && !res.running && res.data && ["done", "stopped", "quota", "no-prompts"].indexOf(res.data.status) >= 0) {
+    finalizeRecheck(res, "command");
+  }
+};
+
+async function resumeRecheckAfterReload() {
+  const rc = nlmState.recheck;
+  if (!rc || rc.status !== "renaming") return;
+  addLog("♻️ Dashboard reload hua — Re-check ka status dobara check kar rahe hain...", "ready");
+  const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_status", focusTab: false }, 15000);
+  const d = res && res.data;
+  if (d && d.status && (!d.mode || d.mode === "recheck_existing")) {
+    if (d.counts) rc.counts = d.counts;
+    if (Array.isArray(d.items)) { rc.items = d.items; syncDownloadedFromAiItems(d.items); }
+    const stillRunning = !!(d.running !== false && d.autoAiRunning !== false && (d.status === "renaming" || d.autoAiRunning === true));
+    if (stillRunning) {
+      rc.status = d.status;
+      persistState({ recheck: rc });
+      renderRecheckPanel();
+      renderAiAutoPanel();
+      recheckRunning = true;
+      recheckSettled = false;
+      recheckStopPending = false;
+      startRecheckPolling();
+    } else {
+      rc.enabled = false;
+      rc.status = (d.status === "renaming") ? "stopped" : d.status;
+      recheckRunning = false;
+      recheckSettled = true;
+      recheckStopPending = false;
+      stopRecheckPolling();
+      persistState({ recheck: rc });
+      renderRecheckPanel();
+      renderAiAutoPanel();
+      addLog("🔍 Re-check ka aakhri status: " + rc.status + ".", "ready");
+    }
+  } else {
+    rc.enabled = false;
+    rc.status = "unknown";
+    recheckRunning = false;
+    recheckSettled = true;
+    recheckStopPending = false;
+    stopRecheckPolling();
+    persistState({ recheck: rc });
+    renderRecheckPanel();
+    renderAiAutoPanel();
+    addLog("⚠️ Re-check ka status NotebookLM se nahi mila — dubara chala sakte hain.", "error");
+  }
+}
+
 window.startAiAutoFlow = async function (opts) {
   const auto = !!(opts && opts.auto === true);
-  if (aiAutoRunning || aiExistingRunning || batchRunning) { if (!auto) updateGlobalStatus("⏳ Pehle se ek batch / AI Auto chal raha hai — khatam hone do ya Stop dabao.", "ready"); return; }
+  if (aiAutoRunning || aiExistingRunning || downloadOnlyRunning || recheckRunning || batchRunning) { if (!auto) updateGlobalStatus("⏳ Pehle se ek batch / AI Auto chal raha hai — khatam hone do ya Stop dabao.", "ready"); return; }
   clearAutoResumeTimer();
   aiAutoStopPending = false;
   // Pichla rename pass timeout/rok diya gaya tha? To wahi batch ka pass dobara chalao, dobara bhejo mat.
   const prev = nlmState.aiAuto;
   const retryPass = prev && prev.enabled && (prev.status === "timeout" || prev.status === "stopped") && Array.isArray(prev.sentNumbers) && prev.sentNumbers.length > 0;
   if (retryPass) {
-    const items = prev.sentNumbers.map((n) => allShorts.find((s) => s.number === n)).filter(Boolean)
-      .map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt || "").slice(0, 3000), types: outputsOf(s) }));
+    const items = prev.sentNumbers.map((n) => allShorts.find((s) => s.number === n)).filter(Boolean).map(buildPromptPayloadItem);
     if (!items.length) { updateGlobalStatus("⚠️ Pichle batch ke prompts dashboard mein nahi mile — naya batch bhejo.", "error"); return; }
     addLog("↻ Pichla batch (P" + prev.batchStart + "–P" + prev.batchEnd + ") dobara rename pass chala rahe hain — dobara bheja nahi jayega.", "ready");
     aiAutoRunning = true; aiAutoSettled = false; aiAutoRunAuto = auto;
@@ -2629,8 +2944,7 @@ window.startAiAutoFlow = async function (opts) {
     return;
   }
   sentNumbers.sort((a, b) => a - b);
-  const sentItems = sentNumbers.map((n) => allShorts.find((s) => s.number === n)).filter(Boolean)
-    .map((s) => ({ number: s.number, title: s.title, prompt: String(s.prompt || "").slice(0, 3000), types: outputsOf(s) }));
+  const sentItems = sentNumbers.map((n) => allShorts.find((s) => s.number === n)).filter(Boolean).map(buildPromptPayloadItem);
   nlmState.aiAuto.sentNumbers = sentNumbers.slice();
   nlmState.aiAuto.batchEnd = sentNumbers[sentNumbers.length - 1];
   nlmState.aiAuto.status = "waiting";
@@ -2650,6 +2964,28 @@ window.startAiAutoFlow = async function (opts) {
 };
 
 window.stopAiAutoFlow = async function () {
+  const rc = nlmState.recheck;
+  if (recheckRunning || (rc && rc.status === "renaming")) {
+    if (recheckStopPending || !recheckRunning) {
+      recheckStopPending = false;
+      recheckSettled = false;
+      finalizeRecheck({ success: false, data: { status: "stopped", counts: rc?.counts } }, "force-stop");
+      return;
+    }
+    recheckStopPending = true;
+    if (rc) { rc.enabled = false; persistState({ recheck: rc }); }
+    addLog("⏹ Re-check rokne ka signal bheja — chal raha item khatam hote hi ruk jayega.", "ready");
+    updateGlobalStatus("⏹ Re-check rok rahe hain...", "ready");
+    renderRecheckPanel();
+    const res = await sendToBridge({ type: "NLM_COMMAND", mode: "auto_ai_stop", focusTab: false }, 10000).catch((e) => ({ success: false, error: e?.message || "stop failed" }));
+    const d = (res && res.data) || res || {};
+    const notRunning = !res || !(res.success || res.ok) || (d.running === false && d.autoAiRunning !== true);
+    if (notRunning && !recheckSettled) {
+      recheckStopPending = false;
+      finalizeRecheck({ success: false, data: { status: "stopped", counts: d.counts || rc?.counts } }, "stop");
+    }
+    return;
+  }
   const dl = nlmState.downloadOnly;
   if (downloadOnlyRunning || (dl && dl.status === "downloading")) {
     if (downloadOnlyStopPending || !downloadOnlyRunning) {
@@ -2849,6 +3185,10 @@ function buildCommand(topic, pointNumber, output) {
     focusTab: st.focusTab !== false,
     waitMs: 20000
   };
+}
+
+function isVerifiedGenerationSuccess(res) {
+  return !!(res && res.success === true && res.confirmed !== false && !res.promptMismatch && !res.safetyAbort);
 }
 
 function isQuotaError(res, errStr) {
@@ -3079,18 +3419,26 @@ async function startAutoBatch(opts) {
         res = await sendToBridge(buildCommand(promptText, item.number, outId), COMMAND_TIMEOUT_MS);
         commandInFlight = false;
         persistState({ inFlightPoint: null, inFlightOutput: null });
-        if (res && res.success) break;
+        if (isVerifiedGenerationSuccess(res)) break;
+        if (res && res.success && res.confirmed === false) {
+          res = Object.assign({}, res, {
+            success: false,
+            unconfirmed: true,
+            error: res.error || "Generation start confirm nahi hua — Studio mein check karein (card tick nahi kiya gaya)."
+          });
+          break;
+        }
         const e = (res?.error || "").toLowerCase();
         const noSideEffect = e.includes("could not be opened") || e.includes("could not be clicked") || e.includes("busy:") || e.includes("not found");
-        if (!noSideEffect || res?.quotaExhausted || batchStopRequested || attempt >= MAX_ATTEMPTS_PER_PROMPT) break;
+        if (!noSideEffect || res?.quotaExhausted || res?.safetyAbort || res?.promptMismatch || batchStopRequested || attempt >= MAX_ATTEMPTS_PER_PROMPT) break;
         updateGlobalStatus(`⚠️ Point ${item.number}: ${res.error} - dobara koshish ${attempt + 1}/${MAX_ATTEMPTS_PER_PROMPT} (4s baad)...`, "error");
         await sleep(4000);
       }
-      if (res && res.success) {
+      if (isVerifiedGenerationSuccess(res)) {
         lastSentOutput = outId;
         markOutputDone(item.number, outId);
         if (opts && typeof opts.onOutputSent === "function") { try { opts.onOutputSent(item.number, outId); } catch (e) {} }
-        addLog(`✓ P${item.number} · ${OUTPUT_LABEL[outId] || outId} bhej diya${res.confirmed === false ? " (confirmation nahi mila - Studio mein check karein)" : ""}`, res.confirmed === false ? "error" : "success");
+        addLog(`✓ P${item.number} · ${OUTPUT_LABEL[outId] || outId} bhej diya`, "success");
         continue;
       }
       failedOutput = outId;
@@ -3098,15 +3446,15 @@ async function startAutoBatch(opts) {
     }
 
     // Stop pressed between two outputs of one prompt: the prompt stays pending with its remaining outputs
-    if (res && res.success && todoOutputs(item).length > 0) {
+    if (isVerifiedGenerationSuccess(res) && todoOutputs(item).length > 0) {
       if (card) card.classList.remove("running");
       persistState({ resumeFromPoint: item.number, lastMessage: `P${item.number}: baaki outputs pending` });
       renderResumeBanner();
       break;
     }
 
-    // The command already ran - if it succeeded, tick it even if Stop was pressed meanwhile.
-    if (res && res.success) {
+    // The command already ran - if it succeeded & confirmed, tick it even if Stop was pressed meanwhile.
+    if (isVerifiedGenerationSuccess(res)) {
       consecutiveErrors = 0;
       markCardCompleted(item.number, true);
       if (card) card.classList.remove("running");
@@ -3115,10 +3463,9 @@ async function startAutoBatch(opts) {
       renderResumeBanner();
 
       const isQueuedLater = res.action === "later";
-      const unconfirmed = res.confirmed === false ? " (⚠ confirmation nahi mila - Studio mein check karein)" : "";
       const statusAction = isQueuedLater
-        ? `⏳ Point ${item.number}: 'Generate later' daba kar queue kiya!${unconfirmed}`
-        : `✓ Point ${item.number}: Successfully Generate ho gaya!${unconfirmed}`;
+        ? `⏳ Point ${item.number}: 'Generate later' daba kar queue kiya!`
+        : `✓ Point ${item.number}: Successfully Generate ho gaya!`;
 
       if (batchStopRequested) {
         updateGlobalStatus("⏹ Auto-Batch user dwara rok diya gaya.", "ready");
@@ -3179,30 +3526,30 @@ async function startAutoBatch(opts) {
     }
 
     const isSafetyAbort =
+      !!(res?.safetyAbort || res?.promptMismatch) ||
       errStr.toLowerCase().includes("safety lock") ||
       errStr.toLowerCase().includes("prompt safety") ||
+      errStr.toLowerCase().includes("prompt mismatch") ||
+      errStr.toLowerCase().includes("verification failed") ||
+      errStr.toLowerCase().includes("stale dialog") ||
+      errStr.toLowerCase().includes("did not match") ||
       errStr.toLowerCase().includes("format select nahi ho saka");
 
     if (isSafetyAbort) {
       stopBatchWith("error", errStr, item.number);
-      updateGlobalStatus(`🛑 Safety Abort: ${errStr}. Batch ROK diya gaya hai.`, "error");
-      if (!auto && !suppressAlerts) alert(`🛑 Safety Lock Activated!\n\n${errStr}\n\nBatch ko yahan ROK diya gaya hai taaki galat format ya khali video na bane.`);
+      updateGlobalStatus(`🛑 Safety Abort (P${item.number}): ${errStr}. Batch ROK diya gaya hai.`, "error");
+      if (!auto && !suppressAlerts) alert(`🛑 Safety Lock Activated (Prompt P${item.number})!\n\n${errStr}\n\nBatch ko yahan ROK diya gaya hai taaki galat format, galat text, ya khali video na bane.`);
       break;
     }
 
-    consecutiveErrors++;
-    if (consecutiveErrors >= 2) {
-      stopBatchWith("error", errStr, item.number);
-      updateGlobalStatus(`🛑 Consecutive Errors (${consecutiveErrors}): ${errStr}. Batch rok diya gaya hai. Resume point: P${item.number}.`, "error");
-      if (!auto && !suppressAlerts) alert(`🛑 Batch Stopped!\n\nLagataar ${consecutiveErrors} prompts par error aaya:\n${errStr}`);
-      break;
-    }
-
-    updateGlobalStatus(`⚠️ Point ${item.number} par issue aaya: ${errStr}. Agla prompt 4s mein try kar rahe hain...`, "error");
-    await sleep(4000);
-    continue;
+    // Never silently skip a failed/unconfirmed prompt and advance resumeFromPoint past it.
+    stopBatchWith("error", errStr, item.number);
+    updateGlobalStatus(`🛑 Point ${item.number} fail hua: ${errStr}. Batch yahin rok diya gaya hai (prompt skip nahi hoga).`, "error");
+    if (!auto && !suppressAlerts) alert(`🛑 Batch Stopped at Prompt P${item.number}!\n\n${errStr}\n\nIs prompt ko skip nahi kiya gaya hai. Studio mein check karke Resume dabayein.`);
+    break;
   }
 
+  const wasStopped = batchStopRequested;
   const remaining = allShorts.filter((s) => !completedPoints.has(s.number) && outputsOf(s).length > 0);
   if (remaining.length === 0 && allShorts.length > 0) {
     persistState({ status: "done", resumeFromPoint: null, resumeAtMs: null, lastMessage: "All prompts done" });
@@ -3451,7 +3798,7 @@ async function initResumeState() {
 
   // first run on a new origin/port or cleared browser data: restore prompts from the extension's copy
   if (freshInstall && backup && Array.isArray(backup.shorts) && backup.shorts.length > 0 && allShorts.length === 0) {
-    allShorts = backup.shorts;
+    allShorts = dedupeShortNumbers(backup.shorts);
     completedPoints = new Set(backup.completed || []);
     downloadedPoints = new Set(backup.downloaded || []);
     saveShortsData();
@@ -3483,13 +3830,16 @@ async function initResumeState() {
   renderResumeBanner();
   if (nlmState.aiAuto && Array.isArray(nlmState.aiAuto.items)) syncDownloadedFromAiItems(nlmState.aiAuto.items);
   if (nlmState.aiExisting && Array.isArray(nlmState.aiExisting.items)) syncDownloadedFromAiItems(nlmState.aiExisting.items);
+  if (nlmState.recheck && Array.isArray(nlmState.recheck.items)) syncDownloadedFromAiItems(nlmState.recheck.items);
   addLog("Dashboard ready.", "ready");
   renderAiAutoPanel();
   renderAiExistingPanel();
   renderDownloadOnlyPanel();
+  renderRecheckPanel();
   resumeAiAutoAfterReload();
   resumeAiExistingAfterReload();
   resumeDownloadOnlyAfterReload();
+  resumeRecheckAfterReload();
 
   // pending auto-resume after a reload / browser restart
   if (set.autoResume && nlmState.status === "limit" && nlmState.resumeAtMs) {

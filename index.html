@@ -208,6 +208,40 @@
           <div class="batch-options-bar"><span id="download-only-status" class="batch-option-hint"></span></div>
         </div>
 
+        <!-- Re-check Existing Items (Title Verification & Fix) -->
+        <div class="batch-control-panel recheck-panel" style="margin-top:12px;">
+          <div class="batch-header">
+            <div class="batch-title-wrapper">
+              <span class="batch-icon">🔍</span>
+              <div>
+                <h3 class="batch-title">Re-check &amp; Fix Titles</h3>
+                <p class="batch-desc">Pehle se bane hue items (Shorts-N / Episode-N) ko dubara khol kar prompt match check karta hai aur galat title sahi karta hai.</p>
+              </div>
+            </div>
+          </div>
+          <div class="recheck-controls-row">
+            <div class="recheck-type-group" role="radiogroup" aria-label="Re-check item types">
+              <label class="recheck-chip"><input type="radio" name="recheck-type" value="both" checked /> <span>Both (Audio + Shorts)</span></label>
+              <label class="recheck-chip"><input type="radio" name="recheck-type" value="audio" /> <span>🎧 Audio (Episode) only</span></label>
+              <label class="recheck-chip"><input type="radio" name="recheck-type" value="video" /> <span>🎬 Shorts (Video) only</span></label>
+            </div>
+            <label class="opt-label recheck-dl-toggle"><input type="checkbox" id="opt-recheck-download" checked /> <span>⬇️ Rename + Download (unchecked = Sirf Rename)</span></label>
+          </div>
+          <div class="batch-actions-bar">
+            <button id="btn-recheck-start" class="btn-batch-start"><span class="btn-batch-icon">🔍▶</span><span>Start Re-check</span></button>
+            <button id="btn-recheck-stop" class="btn-batch-stop" disabled><span class="btn-batch-icon">⏹</span><span>Stop</span></button>
+          </div>
+          <div class="batch-options-bar"><span id="recheck-status" class="batch-option-hint"></span></div>
+          <div id="recheck-results-grid" class="recheck-results-grid" style="display:none;">
+            <span class="recheck-stat">Checked: <strong id="recheck-stat-checked">0</strong></span>
+            <span class="recheck-stat recheck-stat-fixed">Fixed/Renamed: <strong id="recheck-stat-renamed">0</strong></span>
+            <span class="recheck-stat recheck-stat-ok">Already OK: <strong id="recheck-stat-done">0</strong></span>
+            <span class="recheck-stat">Downloaded: <strong id="recheck-stat-downloaded">0</strong></span>
+            <span class="recheck-stat">Skipped: <strong id="recheck-stat-skipped">0</strong></span>
+            <span class="recheck-stat recheck-stat-fail">Failed: <strong id="recheck-stat-failed">0</strong></span>
+          </div>
+        </div>
+
         <!-- v7.9.0: Single Short manual Rename + Download (collapsed by default) -->
         <details class="fold-batch"><summary>🏷️ Ek khula hua Short: Manual Rename + Download</summary>
           <div class="batch-control-panel">
